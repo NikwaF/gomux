@@ -400,3 +400,59 @@ func TestDaemonCopyModeMouseAndTmuxCLI(t *testing.T) {
 		t.Fatalf("expected clipboard yank containing COPY_TARGET, got (%q, %v)", clip, err)
 	}
 }
+
+func TestDaemonFloatingPickerFuzzySearch(t *testing.T) {
+	ep := filepath.Join(t.TempDir(), "gomux-fuzzy.sock")
+	ln, err := ipc.Listen(ep)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	srv, done := ServeListener(ln, ep)
+	defer func() {
+		srv.Shutdown()
+		<-done
+	}()
+
+	c1, err := ipc.Dial(ep, time.Second)
+	if err != nil {
+		t.Fatalf("dial c1: %v", err)
+	}
+	defer c1.Close()
+	_ = protocol.WriteMessage(c1, protocol.MsgNewSession, protocol.EncodeNewSession(protocol.NewSessionReq{
+		Name: "alpha", Cols: 80, Rows: 24, Dir: t.TempDir(), Env: os.Environ(),
+	}))
+	waitForMsg(t, c1, protocol.MsgAttached, 2*time.Second)
+
+	c2, err := ipc.Dial(ep, time.Second)
+	if err != nil {
+		t.Fatalf("dial c2: %v", err)
+	}
+	defer c2.Close()
+	_ = protocol.WriteMessage(c2, protocol.MsgNewSession, protocol.EncodeNewSession(protocol.NewSessionReq{
+		Name: "backend-api", Cols: 80, Rows: 24, Dir: t.TempDir(), Env: os.Environ(),
+	}))
+	waitForMsg(t, c2, protocol.MsgAttached, 2*time.Second)
+
+	// Open session picker, press '/', type bogus query -> "(no matches)", Enter ignored.
+	sendKeys(t, c1,
+		protocol.KeyReq{Key: int32(tcell.KeyCtrlB)},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "s"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "/"},
+	)
+	sendTextKeys(t, c1, "zzz")
+	waitForFrameText(t, c1, "(no matches)", 2*time.Second)
+	sendKeys(t, c1, protocol.KeyReq{Key: int32(tcell.KeyEnter)})
+
+	// Two-step Esc: 1st Esc clears query and restores all sessions.
+	sendKeys(t, c1, protocol.KeyReq{Key: int32(tcell.KeyEscape)})
+	waitForFrameText(t, c1, "alpha", 2*time.Second)
+
+	// Search fuzzy "bap" -> matches "backend-api", Enter jumps straight to it.
+	sendKeys(t, c1, protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "/"})
+	sendTextKeys(t, c1, "bap")
+	waitForFrameText(t, c1, "backend-api", 2*time.Second)
+	sendKeys(t, c1, protocol.KeyReq{Key: int32(tcell.KeyEnter)})
+	if name, _ := protocol.DecodeString(waitForMsg(t, c1, protocol.MsgAttached, 2*time.Second)); name != "backend-api" {
+		t.Fatalf("fuzzy jump = %q, want backend-api", name)
+	}
+}

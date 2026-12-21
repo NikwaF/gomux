@@ -94,16 +94,19 @@ func (g *Grid) SyncFrom(src *Grid) {
 
 // PickerItem represents a single selectable row inside a floating switcher popup.
 type PickerItem struct {
-	Label  string
-	Meta   string
-	Active bool
+	Label    string
+	Meta     string
+	Active   bool
+	MatchPos []int // rune indices within Label to highlight for fuzzy search
 }
 
 // PickerOverlay describes a centered floating switcher dialog drawn over the grid.
 type PickerOverlay struct {
-	Title    string
-	Items    []PickerItem
-	Selected int
+	Title       string
+	Items       []PickerItem
+	Selected    int
+	SearchMode  bool
+	SearchQuery string
 }
 
 // CopyOverlay describes a per-client vim-style scrollback/copy-mode view over one pane.
@@ -293,14 +296,19 @@ func RenderPromptRow(width int, prompt string, warn bool) []protocol.Cell {
 
 func applyPickerOverlay(g *Grid, p *PickerOverlay) {
 	paneH := max(0, g.Height-1)
-	if g.Width < 12 || paneH < 5 || len(p.Items) == 0 {
+	if g.Width < 12 || paneH < 5 {
 		return
 	}
 
 	// Determine box width from content, clamped cleanly inside viewport.
-	maxContentW := len([]rune(p.Title)) + 4
+	maxContentW := max(len([]rune(p.Title))+4, len([]rune("↑↓/jk /:search 0-9 Esc/q"))+2)
+	if p.SearchMode || p.SearchQuery != "" {
+		if qw := len([]rune(p.SearchQuery)) + 6; qw > maxContentW {
+			maxContentW = qw
+		}
+	}
 	for i, it := range p.Items {
-		lineW := 4 + len([]rune(it.Label)) // "[0] " prefix
+		lineW := 4 + len([]rune(it.Label)) // "0: " prefix + "*"
 		if it.Meta != "" {
 			lineW += 2 + len([]rune(it.Meta))
 		}
@@ -311,11 +319,12 @@ func applyPickerOverlay(g *Grid, p *PickerOverlay) {
 			maxContentW = lineW
 		}
 	}
-	innerW := max(26, min(maxContentW+2, g.Width-4))
+	innerW := max(28, min(maxContentW+2, g.Width-4))
 	boxW := innerW + 2
 
-	maxVisible := max(1, min(len(p.Items), paneH-4))
-	boxH := maxVisible + 3 // top border + items + hint row + bottom border
+	itemRows := max(1, len(p.Items)) // reserve 1 row for "(no matches)" when empty
+	maxVisible := max(1, min(itemRows, paneH-4))
+	boxH := maxVisible + 3 // top border + items + search/hint row + bottom border
 
 	startX := (g.Width - boxW) / 2
 	startY := (paneH - boxH) / 2
@@ -326,10 +335,13 @@ func applyPickerOverlay(g *Grid, p *PickerOverlay) {
 		startY = 0
 	}
 
-	selected := max(0, min(p.Selected, len(p.Items)-1))
+	selected := 0
 	scrollStart := 0
-	if selected >= maxVisible {
-		scrollStart = selected - maxVisible + 1
+	if len(p.Items) > 0 {
+		selected = max(0, min(p.Selected, len(p.Items)-1))
+		if selected >= maxVisible {
+			scrollStart = selected - maxVisible + 1
+		}
 	}
 
 	// Deep-copy only rows touched by the overlay so baseGrid remains immutable.
@@ -347,10 +359,11 @@ func applyPickerOverlay(g *Grid, p *PickerOverlay) {
 	boxFg := protocol.CellColor{Kind: protocol.ColorPalette, Index: 7}    // white
 	selBg := protocol.CellColor{Kind: protocol.ColorPalette, Index: 2}    // green
 	selFg := protocol.CellColor{Kind: protocol.ColorPalette, Index: 0}    // black
+	matchFg := protocol.CellColor{Kind: protocol.ColorPalette, Index: 3}  // yellow highlight
 	metaFg := protocol.CellColor{Kind: protocol.ColorPalette, Index: 8}   // gray
 
 	putCell := func(x, y int, ch rune, fg, bg protocol.CellColor, attrs uint8) {
-		g.set(x, y, protocol.Cell{Content: string(ch), Width: 1, Fg: fg, Bg: bg, Attrs: attrs})
+		g.set(x, y, protocol.Cell{Content: protocol.ASCIIString(ch), Width: 1, Fg: fg, Bg: bg, Attrs: attrs})
 	}
 	putText := func(x, y, maxW int, s string, fg, bg protocol.CellColor, attrs uint8) {
 		col := 0
@@ -374,51 +387,89 @@ func applyPickerOverlay(g *Grid, p *PickerOverlay) {
 		putText(startX+2, startY, innerW-2, title, borderFg, boxBg, CellAttrBold)
 	}
 
-	// Item rows.
-	for i := range maxVisible {
-		idx := scrollStart + i
-		y := startY + 1 + i
-		it := p.Items[idx]
-		isSel := idx == selected
-		fg, bg, mFg, attrs := boxFg, boxBg, metaFg, uint8(0)
-		if isSel {
-			fg, bg, mFg, attrs = selFg, selBg, selFg, CellAttrBold
-		} else if it.Active {
-			attrs = CellAttrBold
-		}
-
+	if len(p.Items) == 0 {
+		y := startY + 1
 		putCell(startX, y, '│', borderFg, boxBg, CellAttrBold)
 		for x := 1; x < boxW-1; x++ {
-			putCell(startX+x, y, ' ', fg, bg, attrs)
+			putCell(startX+x, y, ' ', metaFg, boxBg, 0)
 		}
 		putCell(startX+boxW-1, y, '│', borderFg, boxBg, CellAttrBold)
+		putText(startX+2, y, innerW-2, "(no matches)", metaFg, boxBg, 0)
+	} else {
+		// Item rows.
+		for i := range maxVisible {
+			idx := scrollStart + i
+			y := startY + 1 + i
+			it := p.Items[idx]
+			isSel := idx == selected
+			fg, bg, mFg, hlFg, attrs := boxFg, boxBg, metaFg, matchFg, uint8(0)
+			if isSel {
+				fg, bg, mFg, hlFg, attrs = selFg, selBg, selFg, boxFg, CellAttrBold
+			} else if it.Active {
+				attrs = CellAttrBold
+			}
 
-		prefix := "   "
-		if idx < 10 {
-			prefix = fmt.Sprintf("%d: ", idx)
-		}
-		label := prefix + it.Label
-		if it.Active {
-			label += "*"
-		}
+			putCell(startX, y, '│', borderFg, boxBg, CellAttrBold)
+			for x := 1; x < boxW-1; x++ {
+				putCell(startX+x, y, ' ', fg, bg, attrs)
+			}
+			putCell(startX+boxW-1, y, '│', borderFg, boxBg, CellAttrBold)
 
-		metaRunes := len([]rune(it.Meta))
-		availLabel := innerW - 2
-		if metaRunes > 0 && availLabel > metaRunes+2 {
-			availLabel -= metaRunes + 1
-			putText(startX+boxW-2-metaRunes, y, metaRunes, it.Meta, mFg, bg, attrs)
+			prefix := "   "
+			if idx < 10 {
+				prefix = protocol.ASCIIString('0'+rune(idx)) + ": "
+			}
+			metaRunes := len([]rune(it.Meta))
+			availLabel := innerW - 2
+			if metaRunes > 0 && availLabel > metaRunes+2 {
+				availLabel -= metaRunes + 1
+				putText(startX+boxW-2-metaRunes, y, metaRunes, it.Meta, mFg, bg, attrs)
+			}
+
+			// Render prefix, then label with fuzzy-match highlight, then active "*".
+			col := 0
+			for _, rn := range prefix {
+				if col >= availLabel {
+					break
+				}
+				putCell(startX+2+col, y, rn, fg, bg, attrs)
+				col++
+			}
+			mi := 0
+			labelIdx := 0
+			for _, rn := range it.Label {
+				if col >= availLabel {
+					break
+				}
+				cfg, cattrs := fg, attrs
+				if mi < len(it.MatchPos) && it.MatchPos[mi] == labelIdx {
+					cfg = hlFg
+					cattrs = attrs | CellAttrBold
+					mi++
+				}
+				putCell(startX+2+col, y, rn, cfg, bg, cattrs)
+				col++
+				labelIdx++
+			}
+			if it.Active && col < availLabel {
+				putCell(startX+2+col, y, '*', fg, bg, attrs)
+			}
 		}
-		putText(startX+2, y, availLabel, label, fg, bg, attrs)
 	}
 
-	// Hint row.
+	// Bottom search / hint row.
 	hintY := startY + 1 + maxVisible
 	putCell(startX, hintY, '│', borderFg, boxBg, CellAttrBold)
 	for x := 1; x < boxW-1; x++ {
 		putCell(startX+x, hintY, ' ', metaFg, boxBg, 0)
 	}
 	putCell(startX+boxW-1, hintY, '│', borderFg, boxBg, CellAttrBold)
-	putText(startX+2, hintY, innerW-2, "↑↓/jk Enter 0-9 Esc/q", metaFg, boxBg, 0)
+	if p.SearchMode {
+		prompt := "/ " + p.SearchQuery + "█"
+		putText(startX+2, hintY, innerW-2, prompt, borderFg, boxBg, CellAttrBold)
+	} else {
+		putText(startX+2, hintY, innerW-2, "↑↓/jk /:search 0-9 Esc/q", metaFg, boxBg, 0)
+	}
 
 	// Bottom border.
 	botY := hintY + 1

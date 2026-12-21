@@ -106,7 +106,7 @@ gomux show-options                    # Print active ~/.gomux.conf options
 
 **Copy-mode (`Ctrl+B [`):** `h`/`j`/`k`/`l` or arrows, `Ctrl+U`/`Ctrl+D` or `PgUp`/`PgDn`, `g`/`G` top/bottom, `Space`/`v` toggle selection, `y`/`Enter` copy via OSC 52 clipboard, `q`/`Esc` exit.
 
-**Floating switchers (`s` / `w`):** `↑`/`↓` or `j`/`k`, `0`–`9` jump, `Enter` select, `Esc`/`q` cancel.
+**Floating switchers (`s` / `w`):** `↑`/`↓` or `j`/`k`, `/` for live fuzzy search (`Ctrl+N`/`Ctrl+P` to move, two-step `Esc` clears query then closes), `0`–`9` jump, `Enter` select, `Esc`/`q` cancel.
 
 **Mouse (`mouse on` by default):** click inside a pane to focus, drag any border divider to resize, wheel up/down to scroll history.
 

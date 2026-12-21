@@ -37,32 +37,86 @@ type pickerEntry struct {
 	sessionName string
 	windowIdx   int // -1 for session picker
 	label       string
+	origRunes   []rune
+	lowerRunes  []rune
 	meta        string
 	active      bool
 }
 
+type filteredPickerEntry struct {
+	entry    pickerEntry
+	score    int
+	matchPos []int
+}
+
 type pickerState struct {
-	title    string
-	items    []pickerEntry
-	selected int
+	title      string
+	all        []pickerEntry
+	filtered   []filteredPickerEntry
+	query      string
+	searchMode bool
+	selected   int
+}
+
+func newPickerState(title string, entries []pickerEntry, selected int) *pickerState {
+	for i := range entries {
+		entries[i].origRunes, entries[i].lowerRunes = ui.LowerRunes(entries[i].label)
+	}
+	ps := &pickerState{
+		title:    title,
+		all:      entries,
+		filtered: make([]filteredPickerEntry, 0, len(entries)),
+		selected: selected,
+	}
+	ps.refilter(false)
+	return ps
+}
+
+func (p *pickerState) refilter(resetSelection bool) {
+	p.filtered = p.filtered[:0]
+	_, qLower := ui.LowerRunes(p.query)
+	if len(qLower) == 0 {
+		for _, e := range p.all {
+			p.filtered = append(p.filtered, filteredPickerEntry{entry: e})
+		}
+	} else {
+		for _, e := range p.all {
+			if score, pos, ok := ui.FuzzyMatch(e.origRunes, e.lowerRunes, qLower, nil); ok {
+				p.filtered = append(p.filtered, filteredPickerEntry{
+					entry:    e,
+					score:    score,
+					matchPos: pos,
+				})
+			}
+		}
+		sort.SliceStable(p.filtered, func(i, j int) bool {
+			return p.filtered[i].score > p.filtered[j].score
+		})
+	}
+	if resetSelection || p.selected >= len(p.filtered) {
+		p.selected = 0
+	}
 }
 
 func (p *pickerState) toOverlay() *ui.PickerOverlay {
-	if p == nil || len(p.items) == 0 {
+	if p == nil {
 		return nil
 	}
-	items := make([]ui.PickerItem, len(p.items))
-	for i, it := range p.items {
+	items := make([]ui.PickerItem, len(p.filtered))
+	for i, fe := range p.filtered {
 		items[i] = ui.PickerItem{
-			Label:  it.label,
-			Meta:   it.meta,
-			Active: it.active,
+			Label:    fe.entry.label,
+			Meta:     fe.entry.meta,
+			Active:   fe.entry.active,
+			MatchPos: fe.matchPos,
 		}
 	}
 	return &ui.PickerOverlay{
-		Title:    p.title,
-		Items:    items,
-		Selected: p.selected,
+		Title:       p.title,
+		Items:       items,
+		Selected:    p.selected,
+		SearchMode:  p.searchMode,
+		SearchQuery: p.query,
 	}
 }
 
@@ -201,7 +255,7 @@ func (c *clientConn) composeClientGridLocked(ms *managedSession, base *ui.Grid, 
 			hint := " [COPY] hjkl/arrows g/G Ctrl+U/D Space/v:sel y/Enter:copy q/Esc:quit"
 			statusRow = ui.RenderPromptRow(base.Width, hint, true)
 		}
-	case input.ModePicker:
+	case input.ModePicker, input.ModePickerSearch:
 		picker = c.picker.toOverlay()
 	}
 
@@ -1380,6 +1434,14 @@ func (s *Server) handleClientKey(ms *managedSession, cc *clientConn, ev *tcell.E
 		}
 
 	case input.ActionPromptRune:
+		if prevMode == input.ModePickerSearch {
+			if cc.picker != nil && utf8.RuneCountInString(cc.picker.query) < 64 {
+				cc.picker.query += action.Text
+				cc.picker.refilter(true)
+			}
+			ms.markDirty()
+			return keyResult{}
+		}
 		limit := maxWindowNameRunes
 		if prevMode == input.ModeRenameSession {
 			limit = maxSessionNameRunes
@@ -1390,6 +1452,15 @@ func (s *Server) handleClientKey(ms *managedSession, cc *clientConn, ev *tcell.E
 		ms.markDirty()
 
 	case input.ActionPromptBackspace:
+		if prevMode == input.ModePickerSearch {
+			if cc.picker != nil && cc.picker.query != "" {
+				_, size := utf8.DecodeLastRuneInString(cc.picker.query)
+				cc.picker.query = cc.picker.query[:len(cc.picker.query)-size]
+				cc.picker.refilter(true)
+			}
+			ms.markDirty()
+			return keyResult{}
+		}
 		if cc.renameBuf != "" {
 			_, size := utf8.DecodeLastRuneInString(cc.renameBuf)
 			cc.renameBuf = cc.renameBuf[:len(cc.renameBuf)-size]
@@ -1397,6 +1468,14 @@ func (s *Server) handleClientKey(ms *managedSession, cc *clientConn, ev *tcell.E
 		ms.markDirty()
 
 	case input.ActionPromptClear:
+		if prevMode == input.ModePickerSearch {
+			if cc.picker != nil {
+				cc.picker.query = ""
+				cc.picker.refilter(true)
+			}
+			ms.markDirty()
+			return keyResult{}
+		}
 		cc.renameBuf = ""
 		ms.markDirty()
 
@@ -1431,9 +1510,29 @@ func (s *Server) handleClientKey(ms *managedSession, cc *clientConn, ev *tcell.E
 		cc.notice = ""
 		return keyResult{openPicker: "window"}
 
+	case input.ActionPickerSearchStart:
+		if cc.picker != nil {
+			cc.picker.searchMode = true
+			ms.markDirty()
+		}
+
+	case input.ActionPickerSearchEscape:
+		if cc.picker != nil && cc.picker.query != "" {
+			// Two-step Esc: 1st Esc clears query and returns to nav mode showing all items.
+			cc.picker.query = ""
+			cc.picker.searchMode = false
+			cc.picker.refilter(true)
+			cc.handler.EnterPicker()
+		} else {
+			// 2nd Esc (or Esc on empty query) closes popup completely.
+			cc.picker = nil
+			cc.handler.Reset()
+		}
+		ms.markDirty()
+
 	case input.ActionPickerMove:
-		if cc.picker != nil && len(cc.picker.items) > 0 {
-			n := len(cc.picker.items)
+		if cc.picker != nil && len(cc.picker.filtered) > 0 {
+			n := len(cc.picker.filtered)
 			cc.picker.selected = (cc.picker.selected + action.Index + n) % n
 			ms.markDirty()
 		}
@@ -1443,21 +1542,23 @@ func (s *Server) handleClientKey(ms *managedSession, cc *clientConn, ev *tcell.E
 		ms.markDirty()
 
 	case input.ActionPickerSelect:
-		if cc.picker != nil && len(cc.picker.items) > 0 {
-			it := cc.picker.items[cc.picker.selected]
-			cc.picker = nil
+		if cc.picker == nil || len(cc.picker.filtered) == 0 {
+			// Ignore Enter when search yields 0 matches so user can refine query.
 			ms.markDirty()
-			return keyResult{switchTo: &switchTarget{
-				sessionName: it.sessionName,
-				windowIdx:   it.windowIdx,
-			}}
+			return keyResult{}
 		}
+		it := cc.picker.filtered[cc.picker.selected].entry
 		cc.picker = nil
+		cc.handler.Reset()
 		ms.markDirty()
+		return keyResult{switchTo: &switchTarget{
+			sessionName: it.sessionName,
+			windowIdx:   it.windowIdx,
+		}}
 
 	case input.ActionPickerJump:
-		if cc.picker != nil && action.Index >= 0 && action.Index < len(cc.picker.items) {
-			it := cc.picker.items[action.Index]
+		if cc.picker != nil && action.Index >= 0 && action.Index < len(cc.picker.filtered) {
+			it := cc.picker.filtered[action.Index].entry
 			cc.picker = nil
 			ms.markDirty()
 			return keyResult{switchTo: &switchTarget{
@@ -1662,11 +1763,7 @@ func (s *Server) openPicker(curMS *managedSession, cc *clientConn, kind string) 
 	}
 	curMS.mu.Lock()
 	if !curMS.closed {
-		cc.picker = &pickerState{
-			title:    title,
-			items:    items,
-			selected: selected,
-		}
+		cc.picker = newPickerState(title, items, selected)
 		cc.handler.EnterPicker()
 		curMS.markDirty()
 	}

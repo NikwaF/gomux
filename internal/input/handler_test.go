@@ -174,3 +174,23 @@ func TestHandlerCustomPrefixBindingsAndCopyMode(t *testing.T) {
 		t.Fatalf("copy y got (%+v, %v)", act, h.Mode())
 	}
 }
+
+func TestHandlerPickerSearchMode(t *testing.T) {
+	h := NewHandler()
+	h.EnterPicker()
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "/", tcell.ModNone)); act.Type != ActionPickerSearchStart || h.Mode() != ModePickerSearch {
+		t.Fatalf("/ got (%v, %v), want (ActionPickerSearchStart, ModePickerSearch)", act.Type, h.Mode())
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "j", tcell.ModNone)); act.Type != ActionPromptRune || act.Text != "j" {
+		t.Fatalf("j in search mode should type 'j', got %+v", act)
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyCtrlN, "", tcell.ModNone)); act.Type != ActionPickerMove || act.Index != 1 {
+		t.Fatalf("Ctrl+N in search mode got %+v", act)
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyCtrlP, "", tcell.ModNone)); act.Type != ActionPickerMove || act.Index != -1 {
+		t.Fatalf("Ctrl+P in search mode got %+v", act)
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyEscape, "", tcell.ModNone)); act.Type != ActionPickerSearchEscape {
+		t.Fatalf("Esc in search mode got %+v", act)
+	}
+}

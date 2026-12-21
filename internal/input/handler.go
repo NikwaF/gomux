@@ -12,6 +12,7 @@ const (
 	ModeRenameSession
 	ModeRenameWindow
 	ModePicker
+	ModePickerSearch
 	ModeCopy
 )
 
@@ -57,6 +58,8 @@ const (
 	ActionPickerSelect
 	ActionPickerJump
 	ActionPickerCancel
+	ActionPickerSearchStart
+	ActionPickerSearchEscape
 	ActionEnterCopyMode
 	ActionCopyMove       // Index: 0=up,1=down,2=left,3=right
 	ActionCopyPageUp
@@ -178,6 +181,11 @@ func (h *Handler) EnterPicker() {
 	h.mode = ModePicker
 }
 
+// EnterPickerSearch transitions into live fuzzy search mode inside the floating picker.
+func (h *Handler) EnterPickerSearch() {
+	h.mode = ModePickerSearch
+}
+
 // EnterCopyMode transitions into vim-style scrollback/copy mode.
 func (h *Handler) EnterCopyMode() {
 	h.mode = ModeCopy
@@ -217,6 +225,9 @@ func (h *Handler) HandleKey(ev *tcell.EventKey) Action {
 
 	case ModePicker:
 		return h.handlePickerKey(ev)
+
+	case ModePickerSearch:
+		return h.handlePickerSearchKey(ev)
 
 	case ModeCopy:
 		return h.handleCopyKey(ev)
@@ -283,6 +294,9 @@ func (h *Handler) handlePickerKey(ev *tcell.EventKey) Action {
 			return Action{Type: ActionPickerJump, Index: int(ch - '0')}
 		}
 		switch ch {
+		case '/':
+			h.mode = ModePickerSearch
+			return Action{Type: ActionPickerSearchStart}
 		case 'q', 'Q':
 			h.mode = ModeNormal
 			return Action{Type: ActionPickerCancel}
@@ -290,6 +304,39 @@ func (h *Handler) handlePickerKey(ev *tcell.EventKey) Action {
 			return Action{Type: ActionPickerMove, Index: 1}
 		case 'k':
 			return Action{Type: ActionPickerMove, Index: -1}
+		}
+	}
+	return Action{Type: ActionNone}
+}
+
+func (h *Handler) handlePickerSearchKey(ev *tcell.EventKey) Action {
+	switch ev.Key() {
+	case tcell.KeyEscape:
+		return Action{Type: ActionPickerSearchEscape}
+	case tcell.KeyEnter:
+		return Action{Type: ActionPickerSelect}
+	case tcell.KeyUp, tcell.KeyCtrlP:
+		return Action{Type: ActionPickerMove, Index: -1}
+	case tcell.KeyDown, tcell.KeyCtrlN:
+		return Action{Type: ActionPickerMove, Index: 1}
+	case tcell.KeyBackspace, tcell.KeyBackspace2:
+		return Action{Type: ActionPromptBackspace}
+	case tcell.KeyCtrlU:
+		return Action{Type: ActionPromptClear}
+	case tcell.KeyRune:
+		if ev.Modifiers()&tcell.ModCtrl != 0 {
+			switch ev.Str() {
+			case "u", "U":
+				return Action{Type: ActionPromptClear}
+			case "n", "N":
+				return Action{Type: ActionPickerMove, Index: 1}
+			case "p", "P":
+				return Action{Type: ActionPickerMove, Index: -1}
+			}
+			return Action{Type: ActionNone}
+		}
+		if ev.Str() != "" {
+			return Action{Type: ActionPromptRune, Text: ev.Str()}
 		}
 	}
 	return Action{Type: ActionNone}
