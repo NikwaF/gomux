@@ -6,19 +6,7 @@
 
 **A `tmux`-like terminal multiplexer written in pure Go** — bringing a fast, native `tmux` experience to **Windows** (Windows Terminal, WezTerm, PowerShell `pwsh.exe`) and **Linux** as a single zero-dependency binary. No WSL, Cygwin, or MSYS2 required.
 
-```text
-┌──────────────────────────────────────────────────────────────────────────────┐
-│ $ gomux new -s dev                      │ $ go test -race ./...              │
-│ ~/dev > nvim main.go                    │ ok  internal/daemon   1.18s        │
-│                                         │ ok  internal/layout   1.01s        │
-│       ┌───────── Sessions ─────────┐    ├────────────────────────────────────┤
-│       │ 0: dev*             2w 1c  │    │ $ tail -f app.log                  │
-│       │ 1: ops              1w 0c  │    │ INFO  listening on \\.\pipe\gomux  │
-│       │ ↑↓/jk Enter 0-9 Esc/q      │    │                                    │
-│       └────────────────────────────┘    │                                    │
-│ [dev] 0:editor*  1:logs                                     host  04:42      │
-└──────────────────────────────────────────────────────────────────────────────┘
-```
+![gomux demo](assets/demo.gif)
 
 ## Why `gomux`?
 

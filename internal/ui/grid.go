@@ -365,6 +365,9 @@ func applyPickerOverlay(g *Grid, p *PickerOverlay) {
 	putCell := func(x, y int, ch rune, fg, bg protocol.CellColor, attrs uint8) {
 		g.set(x, y, protocol.Cell{Content: protocol.ASCIIString(ch), Width: 1, Fg: fg, Bg: bg, Attrs: attrs})
 	}
+	putCellUL := func(x, y int, ch rune, fg, bg protocol.CellColor, attrs, ul uint8) {
+		g.set(x, y, protocol.Cell{Content: protocol.ASCIIString(ch), Width: 1, Fg: fg, Bg: bg, Attrs: attrs, ULStyle: ul})
+	}
 	putText := func(x, y, maxW int, s string, fg, bg protocol.CellColor, attrs uint8) {
 		col := 0
 		for _, rn := range s {
@@ -402,9 +405,10 @@ func applyPickerOverlay(g *Grid, p *PickerOverlay) {
 			y := startY + 1 + i
 			it := p.Items[idx]
 			isSel := idx == selected
-			fg, bg, mFg, hlFg, attrs := boxFg, boxBg, metaFg, matchFg, uint8(0)
+			fg, bg, mFg, hlFg, attrs, hlUL := boxFg, boxBg, metaFg, matchFg, uint8(0), uint8(0)
 			if isSel {
-				fg, bg, mFg, hlFg, attrs = selFg, selBg, selFg, boxFg, CellAttrBold
+				// On green selected row, use high-contrast dark foreground + underline for matched chars.
+				fg, bg, mFg, hlFg, attrs, hlUL = selFg, selBg, selFg, selFg, CellAttrBold, 1
 			} else if it.Active {
 				attrs = CellAttrBold
 			}
@@ -441,13 +445,14 @@ func applyPickerOverlay(g *Grid, p *PickerOverlay) {
 				if col >= availLabel {
 					break
 				}
-				cfg, cattrs := fg, attrs
+				cfg, cattrs, cul := fg, attrs, uint8(0)
 				if mi < len(it.MatchPos) && it.MatchPos[mi] == labelIdx {
 					cfg = hlFg
 					cattrs = attrs | CellAttrBold
+					cul = hlUL
 					mi++
 				}
-				putCell(startX+2+col, y, rn, cfg, bg, cattrs)
+				putCellUL(startX+2+col, y, rn, cfg, bg, cattrs, cul)
 				col++
 				labelIdx++
 			}
