@@ -1,0 +1,22 @@
+# Binaries and build artifacts
+/dist/
+/gomux
+/gomux.exe
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Go workspace / local files
+go.work
+go.work.sum
+
+# Runtime IPC sockets
+*.sock
+
+# Local planning / handoff notes (kept locally only)
+/plan.md
+/WINDOWS_TEST.md
