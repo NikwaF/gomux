@@ -116,6 +116,16 @@ func run(args []string) error {
 	case "kill-server":
 		return daemon.KillServer(endpoint)
 
+	case "source-file", "source":
+		if len(args) > 2 {
+			return fmt.Errorf("usage: gomux source-file [path]")
+		}
+		path := ""
+		if len(args) == 2 {
+			path = args[1]
+		}
+		return daemon.SourceFile(endpoint, path)
+
 	case "show-options":
 		cfg, err := config.Load("")
 		if err != nil {
@@ -164,6 +174,7 @@ Usage:
   gomux new-window [-t <name>]          Create a new window in session
   gomux kill-session -t <name>          Kill a specific session
   gomux kill-server                     Stop the background server
+  gomux source-file [path]              Hot-reload ~/.gomux.conf (or path) live
   gomux show-options                    Print active ~/.gomux.conf options
 `)
 }

@@ -65,6 +65,7 @@ gomux split-window [-t <name>] [-h|-v]# Split active pane (-h side-by-side, -v s
 gomux new-window [-t <name>]          # Create a new window in session
 gomux kill-session -t <name>          # Kill a specific session
 gomux kill-server                     # Stop the background server and all sessions
+gomux source-file [path]              # Hot-reload ~/.gomux.conf (or path) live across sessions
 gomux show-options                    # Print active ~/.gomux.conf options
 ```
 
@@ -91,9 +92,10 @@ gomux show-options                    # Print active ~/.gomux.conf options
 | `Ctrl+B` `,` | Rename window (inline prompt, max 24 chars) |
 | `Ctrl+B` `s` | Open floating **session** switcher popup |
 | `Ctrl+B` `w` | Open floating **window tree** switcher popup (cross-session) |
+| `Ctrl+B` `:` | Open `tmux`-style command prompt (`Tab` completion, `↑`/`↓` history, `:source-file`, `:set`, `:new -s`, `:kill-session`, ...) |
 | `Ctrl+B` `d` | Detach from session (keeps running in background) |
 
-**Copy-mode (`Ctrl+B [`):** `h`/`j`/`k`/`l` or arrows, `Ctrl+U`/`Ctrl+D` or `PgUp`/`PgDn`, `g`/`G` top/bottom, `Space`/`v` toggle selection, `y`/`Enter` copy via OSC 52 clipboard, `q`/`Esc` exit.
+**Copy-mode (`Ctrl+B [`):** Full Vim navigation — `h`/`j`/`k`/`l` & arrows with numeric counts (`5j`, `3w`, `50G`), word motions (`w`/`W`/`b`/`B`/`e`/`E`), line motions (`0`/`^`/`$`), inline find (`f`/`F`/`t`/`T`, `;`/`,`), matching bracket (`%`), viewport/page scroll (`H`/`M`/`L`, `Ctrl+U`/`Ctrl+D`, `Ctrl+B`/`Ctrl+F`, `Ctrl+Y`/`Ctrl+E`, `zz`/`zt`/`zb`, `g`/`G`), smart-case scrollback search (`/`/`?` with live viewport highlight, `n`/`N`, `*`/`#`, `Ctrl+L` clear), selection (`v`/`Space` char-wise, `V` line-wise, `o` swap anchor, `Esc` clear selection), yank via OSC 52 (`y`/`Enter`, `Y` full line), `q`/`Esc` exit.
 
 **Floating switchers (`s` / `w`):** `↑`/`↓` or `j`/`k`, `/` for live fuzzy search (`Ctrl+N`/`Ctrl+P` to move, two-step `Esc` clears query then closes), `c` to create a new session (in `Ctrl+B s`), `0`–`9` jump, `Enter` select, `Esc`/`q` cancel.
 
@@ -121,9 +123,10 @@ set -g status-fg colour252
 set -g active-border "#89b4fa"
 set -g passive-border 8
 
-# Extra prefix bindings
+# Extra prefix bindings (supports tmux commands & live reload)
 bind | split-window -h
 bind - split-window -v
+bind r source-file ~/.gomux.conf
 ```
 
 ## Architecture

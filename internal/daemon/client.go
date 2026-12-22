@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -110,6 +111,23 @@ func SplitWindow(endpoint, target string, horizontal bool) error {
 // NewWindow creates a new window inside target session.
 func NewWindow(endpoint, target string) error {
 	return simpleRPC(endpoint, protocol.MsgNewWindow, protocol.EncodeString(target))
+}
+
+// SourceFile reloads config from path (defaulting to ~/.gomux.conf / $GOMUX_CONFIG)
+// live across the running daemon and every active session.
+func SourceFile(endpoint, path string) error {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		p = config.DefaultPath()
+	} else {
+		p = config.ExpandPath(p)
+		if !filepath.IsAbs(p) {
+			if abs, err := filepath.Abs(p); err == nil {
+				p = abs
+			}
+		}
+	}
+	return simpleRPC(endpoint, protocol.MsgSourceFile, protocol.EncodeString(p))
 }
 
 // KillServer terminates the daemon and all sessions.
@@ -279,6 +297,13 @@ func runClientUI(conn net.Conn, isNew bool, name string, enableMouse bool) (noti
 			case protocol.MsgClipboard:
 				if txt, err := protocol.DecodeString(msg.payload); err == nil {
 					screen.SetClipboard([]byte(txt))
+				}
+
+			case protocol.MsgSetMouse:
+				if len(msg.payload) > 0 && msg.payload[0] != 0 {
+					screen.EnableMouse(tcell.MouseDragEvents)
+				} else {
+					screen.DisableMouse()
 				}
 
 			case protocol.MsgError:

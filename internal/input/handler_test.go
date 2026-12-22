@@ -233,3 +233,171 @@ func TestHandlerNewSessionShortcutsAndBinding(t *testing.T) {
 		t.Fatalf("picker c got (%+v, %v), want (ActionPickerNewSession, ModePicker)", act, h.Mode())
 	}
 }
+
+func TestHandlerFullVimCopyMode(t *testing.T) {
+	h := NewHandler()
+	h.EnterCopyMode()
+
+	// Leading '0' is line start; '10j' accumulates count=10.
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "0", tcell.ModNone)); act.Type != ActionCopyLineStart {
+		t.Fatalf("leading 0 got %+v, want ActionCopyLineStart", act)
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "1", tcell.ModNone)); act.Type != ActionNone || h.CopyPending() != "1" {
+		t.Fatalf("digit 1 got (%+v, pending=%q)", act, h.CopyPending())
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "0", tcell.ModNone)); act.Type != ActionNone || h.CopyPending() != "10" {
+		t.Fatalf("digit 0 after 1 got (%+v, pending=%q)", act, h.CopyPending())
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "j", tcell.ModNone)); act.Type != ActionCopyMove || act.Index != 1 || act.Count != 10 {
+		t.Fatalf("10j got %+v, want Move down Count=10", act)
+	}
+	if h.CopyPending() != "" {
+		t.Fatalf("pending should clear after motion, got %q", h.CopyPending())
+	}
+
+	// Esc cancels pending count without leaving ModeCopy.
+	h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "5", tcell.ModNone))
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyEscape, "", tcell.ModNone)); act.Type != ActionNone || h.Mode() != ModeCopy || h.CopyPending() != "" {
+		t.Fatalf("5<Esc> got (%+v, mode=%v, pending=%q)", act, h.Mode(), h.CopyPending())
+	}
+
+	// Word, line, page, viewport, bracket, and visual motions.
+	cases := []struct {
+		name string
+		ev   *tcell.EventKey
+		want Action
+	}{
+		{"w", tcell.NewEventKey(tcell.KeyRune, "w", tcell.ModNone), Action{Type: ActionCopyWordForward, Index: 0, Count: 1}},
+		{"W", tcell.NewEventKey(tcell.KeyRune, "W", tcell.ModNone), Action{Type: ActionCopyWordForward, Index: 1, Count: 1}},
+		{"b", tcell.NewEventKey(tcell.KeyRune, "b", tcell.ModNone), Action{Type: ActionCopyWordBackward, Index: 0, Count: 1}},
+		{"B", tcell.NewEventKey(tcell.KeyRune, "B", tcell.ModNone), Action{Type: ActionCopyWordBackward, Index: 1, Count: 1}},
+		{"e", tcell.NewEventKey(tcell.KeyRune, "e", tcell.ModNone), Action{Type: ActionCopyWordEnd, Index: 0, Count: 1}},
+		{"E", tcell.NewEventKey(tcell.KeyRune, "E", tcell.ModNone), Action{Type: ActionCopyWordEnd, Index: 1, Count: 1}},
+		{"^", tcell.NewEventKey(tcell.KeyRune, "^", tcell.ModNone), Action{Type: ActionCopyFirstNonBlank}},
+		{"$", tcell.NewEventKey(tcell.KeyRune, "$", tcell.ModNone), Action{Type: ActionCopyLineEnd, Count: 1}},
+		{"H", tcell.NewEventKey(tcell.KeyRune, "H", tcell.ModNone), Action{Type: ActionCopyViewportTop}},
+		{"M", tcell.NewEventKey(tcell.KeyRune, "M", tcell.ModNone), Action{Type: ActionCopyViewportMid}},
+		{"L", tcell.NewEventKey(tcell.KeyRune, "L", tcell.ModNone), Action{Type: ActionCopyViewportBottom}},
+		{"Ctrl+B", tcell.NewEventKey(tcell.KeyCtrlB, "", tcell.ModNone), Action{Type: ActionCopyFullPageUp, Count: 1}},
+		{"Ctrl+F", tcell.NewEventKey(tcell.KeyCtrlF, "", tcell.ModNone), Action{Type: ActionCopyFullPageDown, Count: 1}},
+		{"Ctrl+Y", tcell.NewEventKey(tcell.KeyCtrlY, "", tcell.ModNone), Action{Type: ActionCopyScrollUp, Count: 1}},
+		{"Ctrl+E", tcell.NewEventKey(tcell.KeyCtrlE, "", tcell.ModNone), Action{Type: ActionCopyScrollDown, Count: 1}},
+		{"Ctrl+L", tcell.NewEventKey(tcell.KeyCtrlL, "", tcell.ModNone), Action{Type: ActionCopyClearSearch}},
+		{"%", tcell.NewEventKey(tcell.KeyRune, "%", tcell.ModNone), Action{Type: ActionCopyMatchBracket}},
+		{"V", tcell.NewEventKey(tcell.KeyRune, "V", tcell.ModNone), Action{Type: ActionCopyToggleSelect, Index: 1}},
+		{"o", tcell.NewEventKey(tcell.KeyRune, "o", tcell.ModNone), Action{Type: ActionCopySwapAnchor}},
+		{";", tcell.NewEventKey(tcell.KeyRune, ";", tcell.ModNone), Action{Type: ActionCopyRepeatFind, Index: 0, Count: 1}},
+		{",", tcell.NewEventKey(tcell.KeyRune, ",", tcell.ModNone), Action{Type: ActionCopyRepeatFind, Index: 1, Count: 1}},
+		{"n", tcell.NewEventKey(tcell.KeyRune, "n", tcell.ModNone), Action{Type: ActionCopySearchNext, Index: 0, Count: 1}},
+		{"N", tcell.NewEventKey(tcell.KeyRune, "N", tcell.ModNone), Action{Type: ActionCopySearchNext, Index: 1, Count: 1}},
+		{"*", tcell.NewEventKey(tcell.KeyRune, "*", tcell.ModNone), Action{Type: ActionCopySearchWord, Index: 0, Count: 1}},
+		{"#", tcell.NewEventKey(tcell.KeyRune, "#", tcell.ModNone), Action{Type: ActionCopySearchWord, Index: 1, Count: 1}},
+	}
+	for _, tc := range cases {
+		if act := h.HandleKey(tc.ev); act != tc.want {
+			t.Fatalf("%s: got %+v, want %+v", tc.name, act, tc.want)
+		}
+	}
+
+	// 2fx pending char find.
+	h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "2", tcell.ModNone))
+	h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "f", tcell.ModNone))
+	if h.CopyPending() != "2f" {
+		t.Fatalf("pending = %q, want 2f", h.CopyPending())
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "x", tcell.ModNone)); act != (Action{Type: ActionCopyFindChar, Index: 0, Count: 2, Text: "x"}) {
+		t.Fatalf("2fx got %+v", act)
+	}
+
+	// zz / zt / zb.
+	h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "z", tcell.ModNone))
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "z", tcell.ModNone)); act.Type != ActionCopyViewCenter {
+		t.Fatalf("zz got %+v", act)
+	}
+	h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "z", tcell.ModNone))
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "t", tcell.ModNone)); act.Type != ActionCopyViewTop {
+		t.Fatalf("zt got %+v", act)
+	}
+	h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "z", tcell.ModNone))
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "b", tcell.ModNone)); act.Type != ActionCopyViewBottom {
+		t.Fatalf("zb got %+v", act)
+	}
+
+	// 50G passes Count=50; bare G passes Count=0.
+	h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "5", tcell.ModNone))
+	h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "0", tcell.ModNone))
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "G", tcell.ModNone)); act.Type != ActionCopyBottom || act.Count != 50 {
+		t.Fatalf("50G got %+v", act)
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "G", tcell.ModNone)); act.Type != ActionCopyBottom || act.Count != 0 {
+		t.Fatalf("bare G got %+v", act)
+	}
+
+	// Copy search mode (/ and ?).
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "/", tcell.ModNone)); act.Type != ActionCopySearchStart || act.Index != 0 || h.Mode() != ModeCopySearch {
+		t.Fatalf("/ got (%+v, mode=%v)", act, h.Mode())
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "a", tcell.ModNone)); act.Type != ActionPromptRune || act.Text != "a" {
+		t.Fatalf("search rune got %+v", act)
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone)); act.Type != ActionPromptCommit || h.Mode() != ModeCopy {
+		t.Fatalf("search enter got (%+v, mode=%v)", act, h.Mode())
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "?", tcell.ModNone)); act.Type != ActionCopySearchStart || act.Index != 1 || h.Mode() != ModeCopySearch {
+		t.Fatalf("? got (%+v, mode=%v)", act, h.Mode())
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyEscape, "", tcell.ModNone)); act.Type != ActionPromptCancel || h.Mode() != ModeCopy {
+		t.Fatalf("search esc got (%+v, mode=%v)", act, h.Mode())
+	}
+
+	// Y forces line-wise yank and returns to ModeNormal.
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "Y", tcell.ModNone)); act.Type != ActionCopyYank || act.Index != 1 || h.Mode() != ModeNormal {
+		t.Fatalf("Y got (%+v, mode=%v)", act, h.Mode())
+	}
+}
+
+func TestHandlerCommandPromptAndSourceFileBind(t *testing.T) {
+	h := NewHandler()
+	h.SetBindings(map[string]string{
+		"r": "source-file ~/.gomux.conf",
+		";": "command-prompt",
+	})
+
+	// Ctrl+B : enters ModeCommandPrompt.
+	h.HandleKey(tcell.NewEventKey(tcell.KeyCtrlB, "", tcell.ModNone))
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, ":", tcell.ModNone)); act.Type != ActionCommandPromptStart || h.Mode() != ModeCommandPrompt {
+		t.Fatalf("Ctrl+B : got (%+v, mode=%v)", act, h.Mode())
+	}
+
+	// Typing, Tab completion, Up/Down history, Backspace, Ctrl+U, Commit, Cancel.
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "s", tcell.ModNone)); act.Type != ActionPromptRune || act.Text != "s" {
+		t.Fatalf("prompt rune got %+v", act)
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyTab, "", tcell.ModNone)); act.Type != ActionCommandComplete {
+		t.Fatalf("Tab got %+v", act)
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyUp, "", tcell.ModNone)); act.Type != ActionCommandHistoryPrev {
+		t.Fatalf("Up got %+v", act)
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyCtrlN, "", tcell.ModNone)); act.Type != ActionCommandHistoryNext {
+		t.Fatalf("Ctrl+N got %+v", act)
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone)); act.Type != ActionPromptCommit || h.Mode() != ModeNormal {
+		t.Fatalf("Enter got (%+v, mode=%v)", act, h.Mode())
+	}
+
+	// Custom bind ';' -> command-prompt, Esc cancels.
+	h.HandleKey(tcell.NewEventKey(tcell.KeyCtrlB, "", tcell.ModNone))
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, ";", tcell.ModNone)); act.Type != ActionCommandPromptStart || h.Mode() != ModeCommandPrompt {
+		t.Fatalf("bind ; got (%+v, mode=%v)", act, h.Mode())
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyEscape, "", tcell.ModNone)); act.Type != ActionPromptCancel || h.Mode() != ModeNormal {
+		t.Fatalf("Esc got (%+v, mode=%v)", act, h.Mode())
+	}
+
+	// Custom bind 'r' -> source-file emits ActionExecCommand.
+	h.HandleKey(tcell.NewEventKey(tcell.KeyCtrlB, "", tcell.ModNone))
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "r", tcell.ModNone)); act.Type != ActionExecCommand || act.Text != "source-file ~/.gomux.conf" {
+		t.Fatalf("bind r source-file got %+v", act)
+	}
+}

@@ -3,6 +3,7 @@ package config
 import (
 	"bufio"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/NikwaF/gomux/internal/protocol"
 )
+
+const maxSourceDepth = 8
 
 // Config holds user preferences loaded from ~/.gomux.conf (or $GOMUX_CONFIG).
 type Config struct {
@@ -55,29 +58,118 @@ func DefaultPath() string {
 	return ".gomux.conf"
 }
 
+// Clone returns a deep copy of c (isolating the Bindings map for concurrent use).
+func (c Config) Clone() Config {
+	out := c
+	if c.Bindings != nil {
+		out.Bindings = maps.Clone(c.Bindings)
+	} else {
+		out.Bindings = make(map[string]string)
+	}
+	return out
+}
+
+// ExpandPath expands a leading "~", "~/", or "~\" to the current user's home directory.
+func ExpandPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if p == "~" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return home
+		}
+		return p
+	}
+	if strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
+// OptionNames returns the list of supported config option names (for tab completion & display).
+func OptionNames() []string {
+	return []string{
+		"prefix",
+		"mouse",
+		"base-index",
+		"status",
+		"status-bg",
+		"status-fg",
+		"active-border",
+		"passive-border",
+		"resize-step",
+		"history-limit",
+		"default-shell",
+	}
+}
+
+// FormatColor returns a readable config string for c (e.g. "#1e1e2e", "colour2", "default").
+func FormatColor(c protocol.CellColor) string {
+	switch c.Kind {
+	case protocol.ColorRGB:
+		return fmt.Sprintf("#%02x%02x%02x", c.R, c.G, c.B)
+	case protocol.ColorPalette:
+		return fmt.Sprintf("colour%d", c.Index)
+	default:
+		return "default"
+	}
+}
+
 // Load reads config from path, falling back cleanly to Default() if the file does not exist.
 func Load(path string) (Config, error) {
 	cfg := Default()
 	if path == "" {
 		path = DefaultPath()
+	} else {
+		path = ExpandPath(path)
 	}
-	f, err := os.Open(path)
-	if err != nil {
+	if err := loadIntoDepth(path, &cfg, 0); err != nil {
 		if os.IsNotExist(err) {
 			return cfg, nil
 		}
 		return cfg, err
 	}
-	defer f.Close()
-
-	if err := Parse(bufio.NewScanner(f), &cfg); err != nil {
-		return cfg, fmt.Errorf("parse %s: %w", path, err)
-	}
 	return cfg, nil
 }
 
-// Parse applies tmux-style `set -g <opt> <val>` and `bind <key> <cmd>` lines into cfg.
+// LoadInto overlays directives from path onto cfg, returning an error if the file does not exist.
+// Supports nested `source-file` directives up to maxSourceDepth levels.
+func LoadInto(path string, cfg *Config) error {
+	if path == "" {
+		path = DefaultPath()
+	} else {
+		path = ExpandPath(path)
+	}
+	return loadIntoDepth(path, cfg, 0)
+}
+
+func loadIntoDepth(path string, cfg *Config, depth int) error {
+	if depth > maxSourceDepth {
+		return fmt.Errorf("source-file recursion limit (%d) exceeded at %s", maxSourceDepth, path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	baseDir := filepath.Dir(path)
+	if err := parseWithDepth(bufio.NewScanner(f), cfg, baseDir, depth); err != nil {
+		return fmt.Errorf("parse %s: %w", path, err)
+	}
+	return nil
+}
+
+// Parse applies tmux-style `set -g <opt> <val>`, `bind <key> <cmd>`, `unbind <key>`,
+// and `source-file <path>` lines into cfg.
 func Parse(scanner *bufio.Scanner, cfg *Config) error {
+	return parseWithDepth(scanner, cfg, "", 0)
+}
+
+func parseWithDepth(scanner *bufio.Scanner, cfg *Config, baseDir string, depth int) error {
 	if cfg.Bindings == nil {
 		cfg.Bindings = make(map[string]string)
 	}
@@ -88,7 +180,7 @@ func Parse(scanner *bufio.Scanner, cfg *Config) error {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		fields := splitFields(line)
+		fields := SplitFields(line)
 		if len(fields) == 0 {
 			continue
 		}
@@ -105,7 +197,7 @@ func Parse(scanner *bufio.Scanner, cfg *Config) error {
 			}
 			opt := fields[idx]
 			val := strings.Join(fields[idx+1:], " ")
-			if err := applyOption(cfg, opt, val); err != nil {
+			if err := applyOption(cfg, opt, val, false); err != nil {
 				return fmt.Errorf("line %d (%s): %w", lineNo, opt, err)
 			}
 
@@ -116,12 +208,40 @@ func Parse(scanner *bufio.Scanner, cfg *Config) error {
 			key := fields[1]
 			cmd := strings.Join(fields[2:], " ")
 			cfg.Bindings[key] = cmd
+
+		case "unbind", "unbind-key":
+			if len(fields) < 2 {
+				continue
+			}
+			delete(cfg.Bindings, fields[1])
+
+		case "source-file", "source":
+			if len(fields) < 2 {
+				continue
+			}
+			target := ExpandPath(strings.Join(fields[1:], " "))
+			if !filepath.IsAbs(target) && baseDir != "" {
+				target = filepath.Join(baseDir, target)
+			}
+			if err := loadIntoDepth(target, cfg, depth+1); err != nil {
+				return fmt.Errorf("line %d (source-file): %w", lineNo, err)
+			}
 		}
 	}
 	return scanner.Err()
 }
 
-func applyOption(cfg *Config, opt, val string) error {
+// ApplyOption applies a single option value into cfg, ignoring unrecognized tmux options.
+func ApplyOption(cfg *Config, opt, val string) error {
+	return applyOption(cfg, opt, val, false)
+}
+
+// ApplyOptionStrict applies a single option value into cfg and returns an error for unknown options.
+func ApplyOptionStrict(cfg *Config, opt, val string) error {
+	return applyOption(cfg, opt, val, true)
+}
+
+func applyOption(cfg *Config, opt, val string, strict bool) error {
 	val = unquote(strings.TrimSpace(val))
 	switch opt {
 	case "prefix":
@@ -199,6 +319,11 @@ func applyOption(cfg *Config, opt, val string) error {
 
 	case "escape-time":
 		// Accepted for .tmux.conf compatibility (gomux uses zero-timeout prefix & leading-edge render).
+
+	default:
+		if strict {
+			return fmt.Errorf("unknown option: %s", opt)
+		}
 	}
 	return nil
 }
@@ -281,7 +406,9 @@ func ParseColor(s string) (protocol.CellColor, error) {
 	return protocol.CellColor{}, fmt.Errorf("unknown color %q", s)
 }
 
-func splitFields(line string) []string {
+// SplitFields splits a tmux-style config or command line into tokens,
+// honoring single/double quotes and '#' comments.
+func SplitFields(line string) []string {
 	var out []string
 	var cur strings.Builder
 	var quote byte

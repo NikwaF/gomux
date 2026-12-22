@@ -120,9 +120,11 @@ type CopyOverlay struct {
 	CursorX       int // relative to Rect.X
 	CursorY       int // relative to Rect.Y
 	HasSelection  bool
+	Linewise      bool
 	AnchorVirtY   int
 	AnchorX       int
 	CursorVirtY   int
+	SearchPattern *vt.SearchPattern
 }
 
 // CloneWithOverlay returns a shallow copy of g with only the bottom status row,
@@ -175,6 +177,20 @@ func applyCopyOverlay(g *Grid, ov *CopyOverlay) {
 
 	selFg := protocol.CellColor{Kind: protocol.ColorPalette, Index: 0}
 	selBg := protocol.CellColor{Kind: protocol.ColorPalette, Index: 3} // amber selection highlight
+	matchFg := protocol.CellColor{Kind: protocol.ColorPalette, Index: 0}
+	matchBg := protocol.CellColor{Kind: protocol.ColorPalette, Index: 6} // cyan search match highlight
+	matchActBg := protocol.CellColor{Kind: protocol.ColorPalette, Index: 11} // bright yellow active match
+
+	hasSearch := !ov.SearchPattern.Empty()
+	var matchStack [512]uint8
+	var marks []uint8
+	if hasSearch {
+		if ov.Rect.W <= len(matchStack) {
+			marks = matchStack[:ov.Rect.W]
+		} else {
+			marks = make([]uint8, ov.Rect.W)
+		}
+	}
 
 	ov.Buffer.WithReadLock(func(view vt.ReadView) {
 		sbLen := view.ScrollbackLen()
@@ -185,6 +201,13 @@ func applyCopyOverlay(g *Grid, ov *CopyOverlay) {
 				continue
 			}
 			virtY := sbLen - offset + y
+			if hasSearch {
+				activeCol := -1
+				if virtY == ov.CursorVirtY {
+					activeCol = ov.CursorX
+				}
+				vt.MarkLineMatches(view, sbLen, virtY, ov.Rect.W, ov.SearchPattern, marks, activeCol)
+			}
 			for x := range ov.Rect.W {
 				sx := ov.Rect.X + x
 				if sx < 0 || sx >= g.Width {
@@ -199,9 +222,17 @@ func applyCopyOverlay(g *Grid, ov *CopyOverlay) {
 				} else {
 					pc = uvCellToProtocol(c)
 				}
-				if ov.HasSelection && inCopySelection(x, virtY, ov.AnchorX, ov.AnchorVirtY, ov.CursorX, ov.CursorVirtY) {
+				if ov.HasSelection && inCopySelection(x, virtY, ov.AnchorX, ov.AnchorVirtY, ov.CursorX, ov.CursorVirtY, ov.Linewise) {
 					pc.Fg = selFg
 					pc.Bg = selBg
+				} else if hasSearch && marks[x] != vt.MatchNone {
+					pc.Fg = matchFg
+					if marks[x] == vt.MatchActive {
+						pc.Bg = matchActBg
+						pc.Attrs |= CellAttrBold
+					} else {
+						pc.Bg = matchBg
+					}
 				}
 				g.set(sx, sy, pc)
 			}
@@ -230,13 +261,16 @@ func applyCopyOverlay(g *Grid, ov *CopyOverlay) {
 	g.CursorHidden = false
 }
 
-func inCopySelection(x, y, ax, ay, bx, by int) bool {
+func inCopySelection(x, y, ax, ay, bx, by int, linewise bool) bool {
 	if ay > by || (ay == by && ax > bx) {
 		ax, bx = bx, ax
 		ay, by = by, ay
 	}
 	if y < ay || y > by {
 		return false
+	}
+	if linewise {
+		return true
 	}
 	if ay == by {
 		return x >= ax && x <= bx

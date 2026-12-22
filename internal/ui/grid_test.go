@@ -1,9 +1,12 @@
 package ui
 
 import (
+	"io"
 	"testing"
 
+	"github.com/NikwaF/gomux/internal/layout"
 	"github.com/NikwaF/gomux/internal/protocol"
+	"github.com/NikwaF/gomux/internal/vt"
 )
 
 func TestDiffGridModes(t *testing.T) {
@@ -92,6 +95,57 @@ func TestCloneWithPickerOverlayLeavesBaseUntouched(t *testing.T) {
 	// Ensure tiny screen does not panic.
 	tiny := NewGrid(8, 3)
 	_ = tiny.CloneWithOverlay(nil, ov)
+}
+
+func TestCopyOverlaySearchHighlightAndLinewiseSelection(t *testing.T) {
+	buf := vt.NewBuffer(20, 4)
+	defer buf.Close()
+	go io.Copy(io.Discard, buf)
+	_, _ = buf.Write([]byte("foo bar foo\r\nsecond line\r\nthird foo line"))
+
+	base := NewGrid(20, 5)
+	ov := &CopyOverlay{
+		PaneID:        0,
+		Rect:          layout.Rect{X: 0, Y: 0, W: 20, H: 4},
+		Buffer:        buf,
+		CursorX:       0,
+		CursorY:       0,
+		CursorVirtY:   0,
+		HasSelection:  true,
+		Linewise:      true,
+		AnchorX:       5,
+		AnchorVirtY:   1,
+		SearchPattern: vt.CompileSearchPattern("foo"),
+	}
+	out := base.CloneWithClientOverlays(nil, nil, ov)
+
+	// Row 0 & row 1 are linewise selected (amber bg = palette 3) across full width,
+	// overriding search highlight on row 0.
+	if out.Rows[0][0].Bg.Index != 3 || out.Rows[0][19].Bg.Index != 3 {
+		t.Fatalf("expected row 0 full-width linewise selection (bg=3), got col0=%d col19=%d", out.Rows[0][0].Bg.Index, out.Rows[0][19].Bg.Index)
+	}
+	if out.Rows[1][0].Bg.Index != 3 || out.Rows[1][19].Bg.Index != 3 {
+		t.Fatalf("expected row 1 full-width linewise selection (bg=3), got col0=%d col19=%d", out.Rows[1][0].Bg.Index, out.Rows[1][19].Bg.Index)
+	}
+
+	// Row 2 is unselected: "foo" at cols 6..8 gets cyan search highlight (palette 6).
+	if out.Rows[2][6].Bg.Index != 6 || out.Rows[2][8].Bg.Index != 6 {
+		t.Fatalf("expected search highlight bg=6 on row 2 cols 6..8, got %d..%d", out.Rows[2][6].Bg.Index, out.Rows[2][8].Bg.Index)
+	}
+	if out.Rows[2][0].Bg.Index == 6 {
+		t.Fatalf("unexpected search highlight at row 2 col 0")
+	}
+
+	// Clear selection: row 0 cols 0..2 should now show active match highlight (palette 11 + bold)
+	// and cols 8..10 should show other match highlight (palette 6).
+	ov.HasSelection = false
+	out2 := base.CloneWithClientOverlays(nil, nil, ov)
+	if out2.Rows[0][0].Bg.Index != 11 || out2.Rows[0][0].Attrs&CellAttrBold == 0 {
+		t.Fatalf("expected active match highlight bg=11 bold at (0,0), got bg=%d attrs=%d", out2.Rows[0][0].Bg.Index, out2.Rows[0][0].Attrs)
+	}
+	if out2.Rows[0][8].Bg.Index != 6 {
+		t.Fatalf("expected secondary match highlight bg=6 at (0,8), got bg=%d", out2.Rows[0][8].Bg.Index)
+	}
 }
 
 func containsStr(haystack, needle string) bool {

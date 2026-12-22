@@ -296,6 +296,30 @@ func (s *Session) RemovePane(paneID int, area layout.Rect) (empty bool, err erro
 	return false, nil
 }
 
+// RemoveActiveWindow closes all panes in the active window and removes it.
+// Returns true if the last window in the session was closed.
+func (s *Session) RemoveActiveWindow(area layout.Rect) bool {
+	if s == nil || len(s.Windows) == 0 || s.Active < 0 || s.Active >= len(s.Windows) {
+		return true
+	}
+	w := s.Windows[s.Active]
+	for _, p := range w.Panes {
+		if p != nil {
+			_ = p.Close()
+		}
+	}
+	s.Windows = append(s.Windows[:s.Active], s.Windows[s.Active+1:]...)
+	if len(s.Windows) == 0 {
+		s.Active = -1
+		return true
+	}
+	if s.Active >= len(s.Windows) {
+		s.Active = len(s.Windows) - 1
+	}
+	s.ResizeWindow(s.ActiveWindow(), area)
+	return false
+}
+
 // Close closes every live pane across all windows.
 func (s *Session) Close() {
 	for _, w := range s.Windows {

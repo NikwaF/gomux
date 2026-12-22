@@ -39,6 +39,7 @@ const (
 	MsgSendKeys
 	MsgSplitWindow
 	MsgNewWindow
+	MsgSourceFile
 
 	// Server -> Client
 	MsgAttached Type = iota + 100
@@ -51,6 +52,7 @@ const (
 	MsgError
 	MsgPong
 	MsgClipboard
+	MsgSetMouse
 )
 
 // ColorKind identifies how a CellColor is encoded.

@@ -21,7 +21,6 @@ import (
 	"github.com/NikwaF/gomux/internal/protocol"
 	"github.com/NikwaF/gomux/internal/session"
 	"github.com/NikwaF/gomux/internal/ui"
-	"github.com/NikwaF/gomux/internal/vt"
 )
 
 const (
@@ -127,16 +126,6 @@ func (p *pickerState) toOverlay() *ui.PickerOverlay {
 	}
 }
 
-type copyState struct {
-	paneID       int
-	scrollOffset int
-	cursorX      int
-	cursorY      int
-	hasSelection bool
-	anchorX      int
-	anchorVirtY  int
-}
-
 type switchTarget struct {
 	sessionName   string // if non-empty, jump directly to this session
 	windowIdx     int    // -1 keeps target session's active window; >=0 selects specific window
@@ -163,6 +152,10 @@ type clientConn struct {
 	handler       *input.Handler
 	pendingKillID int
 	renameBuf     string
+	cmdBuf        string
+	cmdHist       []string
+	cmdHistIdx    int
+	cmdDraft      string
 	picker        *pickerState
 	copyMode      *copyState
 	dragNode      *layout.Node
@@ -216,7 +209,7 @@ func (c *clientConn) composeClientGridLocked(ms *managedSession, base *ui.Grid, 
 	var picker *ui.PickerOverlay
 	var copyOv *ui.CopyOverlay
 
-	if mode == input.ModeCopy && c.copyMode != nil {
+	if (mode == input.ModeCopy || mode == input.ModeCopySearch) && c.copyMode != nil {
 		if w := ms.sess.ActiveWindow(); w != nil {
 			area := ms.paneAreaLocked()
 			for _, pr := range w.Tree.Rects(area) {
@@ -235,9 +228,11 @@ func (c *clientConn) composeClientGridLocked(ms *managedSession, base *ui.Grid, 
 							CursorX:       c.copyMode.cursorX,
 							CursorY:       c.copyMode.cursorY,
 							HasSelection:  c.copyMode.hasSelection,
+							Linewise:      c.copyMode.linewise,
 							AnchorX:       c.copyMode.anchorX,
 							AnchorVirtY:   c.copyMode.anchorVirtY,
 							CursorVirtY:   sbLen - c.copyMode.scrollOffset + c.copyMode.cursorY,
+							SearchPattern: c.copyMode.searchPattern,
 						}
 					}
 					break
@@ -259,10 +254,37 @@ func (c *clientConn) composeClientGridLocked(ms *managedSession, base *ui.Grid, 
 		statusRow = ui.RenderPromptRow(base.Width, fmt.Sprintf(" rename-window: %s█", c.renameBuf), false)
 	case input.ModeNewSession:
 		statusRow = ui.RenderPromptRow(base.Width, fmt.Sprintf(" new-session: %s█", c.renameBuf), false)
+	case input.ModeCommandPrompt:
+		statusRow = ui.RenderPromptRow(base.Width, fmt.Sprintf(":%s█", c.cmdBuf), false)
 	case input.ModeCopy:
 		if base.Height > 0 {
-			hint := " [COPY] hjkl/arrows g/G Ctrl+U/D Space/v:sel y/Enter:copy q/Esc:quit"
+			tag := "[COPY]"
+			if c.copyMode != nil && c.copyMode.hasSelection {
+				if c.copyMode.linewise {
+					tag = "[V-LINE]"
+				} else {
+					tag = "[VISUAL]"
+				}
+			}
+			pending := c.handler.CopyPending()
+			var hint string
+			if c.notice != "" {
+				hint = fmt.Sprintf(" %s %s", tag, c.notice)
+			} else {
+				hint = fmt.Sprintf(" %s hjkl w/b/e 0/^/$ f/t /? n/N v/V y q", tag)
+			}
+			if pending != "" {
+				hint += " [" + pending + "]"
+			}
 			statusRow = ui.RenderPromptRow(base.Width, hint, true)
+		}
+	case input.ModeCopySearch:
+		if base.Height > 0 && c.copyMode != nil {
+			prefix := '/'
+			if !c.copyMode.searchForward {
+				prefix = '?'
+			}
+			statusRow = ui.RenderPromptRow(base.Width, fmt.Sprintf(" %c%s█", prefix, c.copyMode.searchInput), false)
 		}
 	case input.ModePicker, input.ModePickerSearch:
 		picker = c.picker.toOverlay()
@@ -695,9 +717,10 @@ func (s *Server) flushSession(ms *managedSession, now time.Time) {
 }
 
 func (s *Server) handleConn(conn net.Conn) {
+	cfg := s.configSnapshot()
 	h := input.NewHandler()
-	h.SetPrefix(s.cfg.PrefixRune)
-	h.SetBindings(s.cfg.Bindings)
+	h.SetPrefix(cfg.PrefixRune)
+	h.SetBindings(cfg.Bindings)
 	cc := &clientConn{
 		conn:          conn,
 		handler:       h,
@@ -810,6 +833,18 @@ func (s *Server) handleConn(conn net.Conn) {
 			return
 		}
 		s.flushSession(ms, time.Now())
+		_ = cc.send(protocol.MsgOK, nil)
+
+	case protocol.MsgSourceFile:
+		path, err := protocol.DecodeString(payload)
+		if err != nil {
+			_ = cc.send(protocol.MsgError, protocol.EncodeString(err.Error()))
+			return
+		}
+		if _, err := s.sourceFile(path); err != nil {
+			_ = cc.send(protocol.MsgError, protocol.EncodeString(err.Error()))
+			return
+		}
 		_ = cc.send(protocol.MsgOK, nil)
 
 	case protocol.MsgKillServer:
@@ -962,10 +997,11 @@ func (s *Server) createSession(req protocol.NewSessionReq, cc *clientConn) (*man
 		env = os.Environ()
 	}
 
+	cfg := s.cfg.Clone()
 	ms := &managedSession{
 		name:      name,
 		createdAt: time.Now(),
-		cfg:       s.cfg,
+		cfg:       cfg,
 		env:       env,
 		clients:   make(map[*clientConn]struct{}),
 		effCols:   cols,
@@ -980,11 +1016,11 @@ func (s *Server) createSession(req protocol.NewSessionReq, cc *clientConn) (*man
 		s.mu.Unlock()
 		return nil, err
 	}
-	if s.cfg.DefaultShell != "" {
-		sess.SetDefaultShell(s.cfg.DefaultShell)
+	if cfg.DefaultShell != "" {
+		sess.SetDefaultShell(cfg.DefaultShell)
 	}
-	if s.cfg.HistoryLimit > 0 {
-		sess.SetHistoryLimit(s.cfg.HistoryLimit)
+	if cfg.HistoryLimit > 0 {
+		sess.SetHistoryLimit(cfg.HistoryLimit)
 	}
 	ms.sess = sess
 
@@ -1167,6 +1203,27 @@ func (s *Server) serveAttachedClient(initialMS *managedSession, cc *clientConn) 
 				s.flushSession(curMS, time.Now())
 				continue
 			}
+			if res.execCommand != nil {
+				cmdRes := s.executeCommand(curMS, cc, *res.execCommand)
+				if cmdRes.closed {
+					return
+				}
+				if cmdRes.detach {
+					curMS.mu.Lock()
+					name := curMS.name
+					curMS.mu.Unlock()
+					_ = cc.send(protocol.MsgDetached, protocol.EncodeString(name))
+					return
+				}
+				if cmdRes.nextMS != nil {
+					curMS = cmdRes.nextMS
+				}
+				if cmdRes.openPicker != "" {
+					s.openPicker(curMS, cc, cmdRes.openPicker)
+				}
+				s.flushSession(curMS, time.Now())
+				continue
+			}
 			// Forwarded keys wait for the shell's async PTY echo -> leading-edge wakeCh
 			// instead of wasting a full-grid compose before the echo arrives.
 			if !res.forwarded {
@@ -1177,12 +1234,9 @@ func (s *Server) serveAttachedClient(initialMS *managedSession, cc *clientConn) 
 }
 
 func (s *Server) handleClientMouse(ms *managedSession, cc *clientConn, req protocol.MouseReq) {
-	if !s.cfg.Mouse {
-		return
-	}
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
-	if ms.closed {
+	if ms.closed || !ms.cfg.Mouse {
 		return
 	}
 	w := ms.sess.ActiveWindow()
@@ -1219,7 +1273,7 @@ func (s *Server) handleClientMouse(ms *managedSession, cc *clientConn, req proto
 		}
 		if cc.copyMode != nil && cc.copyMode.paneID == paneID {
 			cc.copyMode.scrollOffset = max(0, cc.copyMode.scrollOffset-mouseWheelStep)
-			if cc.copyMode.scrollOffset == 0 && !cc.copyMode.hasSelection {
+			if cc.copyMode.scrollOffset == 0 && !cc.copyMode.hasSelection && cc.handler.Mode() == input.ModeCopy && cc.copyMode.searchPattern.Empty() {
 				cc.copyMode = nil
 				cc.handler.Reset()
 			}
@@ -1273,6 +1327,7 @@ type keyResult struct {
 	openPicker    string // "session" or "window"
 	renameSession *string
 	newSession    *string
+	execCommand   *string
 	switchTo      *switchTarget
 	clipboard     string
 }
@@ -1335,16 +1390,16 @@ func (s *Server) handleClientKey(ms *managedSession, cc *clientConn, ev *tcell.E
 		ms.markDirty()
 
 	case input.ActionResizeLeft:
-		ms.sess.ResizeActive(layout.DirLeft, s.cfg.ResizeStep, area)
+		ms.sess.ResizeActive(layout.DirLeft, ms.cfg.ResizeStep, area)
 		ms.markDirty()
 	case input.ActionResizeRight:
-		ms.sess.ResizeActive(layout.DirRight, s.cfg.ResizeStep, area)
+		ms.sess.ResizeActive(layout.DirRight, ms.cfg.ResizeStep, area)
 		ms.markDirty()
 	case input.ActionResizeUp:
-		ms.sess.ResizeActive(layout.DirUp, s.cfg.ResizeStep, area)
+		ms.sess.ResizeActive(layout.DirUp, ms.cfg.ResizeStep, area)
 		ms.markDirty()
 	case input.ActionResizeDown:
-		ms.sess.ResizeActive(layout.DirDown, s.cfg.ResizeStep, area)
+		ms.sess.ResizeActive(layout.DirDown, ms.cfg.ResizeStep, area)
 		ms.markDirty()
 
 	case input.ActionKillPaneRequest:
@@ -1427,11 +1482,40 @@ func (s *Server) handleClientKey(ms *managedSession, cc *clientConn, ev *tcell.E
 			ms.markDirty()
 		}
 
-	case input.ActionCopyMove, input.ActionCopyPageUp, input.ActionCopyPageDown, input.ActionCopyTop, input.ActionCopyBottom, input.ActionCopyToggleSelect:
-		s.handleCopyActionLocked(ms, cc, action.Type, action.Index, area)
+	case input.ActionCopyMove,
+		input.ActionCopyPageUp,
+		input.ActionCopyPageDown,
+		input.ActionCopyFullPageUp,
+		input.ActionCopyFullPageDown,
+		input.ActionCopyScrollUp,
+		input.ActionCopyScrollDown,
+		input.ActionCopyTop,
+		input.ActionCopyBottom,
+		input.ActionCopyLineStart,
+		input.ActionCopyFirstNonBlank,
+		input.ActionCopyLineEnd,
+		input.ActionCopyWordForward,
+		input.ActionCopyWordBackward,
+		input.ActionCopyWordEnd,
+		input.ActionCopyViewportTop,
+		input.ActionCopyViewportMid,
+		input.ActionCopyViewportBottom,
+		input.ActionCopyFindChar,
+		input.ActionCopyRepeatFind,
+		input.ActionCopyMatchBracket,
+		input.ActionCopyViewCenter,
+		input.ActionCopyViewTop,
+		input.ActionCopyViewBottom,
+		input.ActionCopyToggleSelect,
+		input.ActionCopySwapAnchor,
+		input.ActionCopySearchStart,
+		input.ActionCopySearchNext,
+		input.ActionCopySearchWord,
+		input.ActionCopyClearSearch:
+		s.handleCopyActionLocked(ms, cc, action, area)
 
 	case input.ActionCopyYank:
-		txt := extractCopyTextLocked(ms, cc, area)
+		txt := extractCopyTextLocked(ms, cc, area, action.Index == 1)
 		cc.copyMode = nil
 		if txt != "" {
 			cc.setNoticeLocked(fmt.Sprintf("copied %d chars", utf8.RuneCountInString(txt)), ms)
@@ -1440,7 +1524,16 @@ func (s *Server) handleClientKey(ms *managedSession, cc *clientConn, ev *tcell.E
 		ms.markDirty()
 
 	case input.ActionCopyExit:
+		if action.Index == 1 && cc.copyMode != nil && cc.copyMode.hasSelection {
+			// Soft Esc clears active visual selection first (Vim UX) and stays in copy-mode.
+			cc.copyMode.hasSelection = false
+			cc.copyMode.linewise = false
+			cc.handler.EnterCopyMode()
+			ms.markDirty()
+			return keyResult{}
+		}
 		cc.copyMode = nil
+		cc.notice = ""
 		ms.markDirty()
 
 	case input.ActionRenameSessionStart:
@@ -1463,7 +1556,31 @@ func (s *Server) handleClientKey(ms *managedSession, cc *clientConn, ev *tcell.E
 		cc.handler.EnterNewSession()
 		ms.markDirty()
 
+	case input.ActionCommandPromptStart:
+		cc.cmdBuf = ""
+		cc.cmdDraft = ""
+		cc.cmdHistIdx = len(cc.cmdHist)
+		cc.notice = ""
+		cc.handler.EnterCommandPrompt()
+		ms.markDirty()
+
+	case input.ActionCommandHistoryPrev, input.ActionCommandHistoryNext, input.ActionCommandComplete:
+		if prevMode == input.ModeCommandPrompt {
+			return handleCommandPromptKeyLocked(ms, cc, action)
+		}
+
+	case input.ActionExecCommand:
+		cmd := action.Text
+		return keyResult{execCommand: &cmd}
+
 	case input.ActionPromptRune:
+		if prevMode == input.ModeCommandPrompt {
+			return handleCommandPromptKeyLocked(ms, cc, action)
+		}
+		if prevMode == input.ModeCopySearch {
+			s.handleCopySearchPromptLocked(ms, cc, action, area)
+			return keyResult{}
+		}
 		if prevMode == input.ModePickerSearch {
 			if cc.picker != nil && utf8.RuneCountInString(cc.picker.query) < 64 {
 				cc.picker.query += action.Text
@@ -1482,6 +1599,13 @@ func (s *Server) handleClientKey(ms *managedSession, cc *clientConn, ev *tcell.E
 		ms.markDirty()
 
 	case input.ActionPromptBackspace:
+		if prevMode == input.ModeCommandPrompt {
+			return handleCommandPromptKeyLocked(ms, cc, action)
+		}
+		if prevMode == input.ModeCopySearch {
+			s.handleCopySearchPromptLocked(ms, cc, action, area)
+			return keyResult{}
+		}
 		if prevMode == input.ModePickerSearch {
 			if cc.picker != nil && cc.picker.query != "" {
 				_, size := utf8.DecodeLastRuneInString(cc.picker.query)
@@ -1498,6 +1622,13 @@ func (s *Server) handleClientKey(ms *managedSession, cc *clientConn, ev *tcell.E
 		ms.markDirty()
 
 	case input.ActionPromptClear:
+		if prevMode == input.ModeCommandPrompt {
+			return handleCommandPromptKeyLocked(ms, cc, action)
+		}
+		if prevMode == input.ModeCopySearch {
+			s.handleCopySearchPromptLocked(ms, cc, action, area)
+			return keyResult{}
+		}
 		if prevMode == input.ModePickerSearch {
 			if cc.picker != nil {
 				cc.picker.query = ""
@@ -1510,10 +1641,24 @@ func (s *Server) handleClientKey(ms *managedSession, cc *clientConn, ev *tcell.E
 		ms.markDirty()
 
 	case input.ActionPromptCancel:
+		if prevMode == input.ModeCommandPrompt {
+			return handleCommandPromptKeyLocked(ms, cc, action)
+		}
+		if prevMode == input.ModeCopySearch {
+			s.handleCopySearchPromptLocked(ms, cc, action, area)
+			return keyResult{}
+		}
 		cc.renameBuf = ""
 		ms.markDirty()
 
 	case input.ActionPromptCommit:
+		if prevMode == input.ModeCommandPrompt {
+			return handleCommandPromptKeyLocked(ms, cc, action)
+		}
+		if prevMode == input.ModeCopySearch {
+			s.handleCopySearchPromptLocked(ms, cc, action, area)
+			return keyResult{}
+		}
 		val := strings.TrimSpace(cc.renameBuf)
 		cc.renameBuf = ""
 		if prevMode == input.ModeRenameSession {
@@ -1613,137 +1758,6 @@ func (s *Server) handleClientKey(ms *managedSession, cc *clientConn, ev *tcell.E
 	}
 
 	return keyResult{}
-}
-
-func (s *Server) handleCopyActionLocked(ms *managedSession, cc *clientConn, act input.ActionType, dir int, area layout.Rect) {
-	cs := cc.copyMode
-	w := ms.sess.ActiveWindow()
-	if cs == nil || w == nil {
-		return
-	}
-	p := w.Panes[cs.paneID]
-	if p == nil {
-		return
-	}
-	paneW, paneH := 80, 24
-	for _, pr := range w.Tree.Rects(area) {
-		if pr.PaneID == cs.paneID {
-			paneW, paneH = pr.Rect.W, pr.Rect.H
-			break
-		}
-	}
-	sbLen := p.VT().ScrollbackLen()
-
-	switch act {
-	case input.ActionCopyMove:
-		switch dir {
-		case 0: // up
-			if cs.cursorY > 0 {
-				cs.cursorY--
-			} else if cs.scrollOffset < sbLen {
-				cs.scrollOffset++
-			}
-		case 1: // down
-			if cs.cursorY < paneH-1 {
-				cs.cursorY++
-			} else if cs.scrollOffset > 0 {
-				cs.scrollOffset--
-			}
-		case 2: // left
-			if cs.cursorX > 0 {
-				cs.cursorX--
-			}
-		case 3: // right
-			if cs.cursorX < paneW-1 {
-				cs.cursorX++
-			}
-		}
-	case input.ActionCopyPageUp:
-		cs.scrollOffset = min(sbLen, cs.scrollOffset+max(1, paneH/2))
-	case input.ActionCopyPageDown:
-		cs.scrollOffset = max(0, cs.scrollOffset-max(1, paneH/2))
-	case input.ActionCopyTop:
-		cs.scrollOffset = sbLen
-		cs.cursorY = 0
-	case input.ActionCopyBottom:
-		cs.scrollOffset = 0
-		cs.cursorY = max(0, paneH-1)
-	case input.ActionCopyToggleSelect:
-		if cs.hasSelection {
-			cs.hasSelection = false
-		} else {
-			cs.hasSelection = true
-			cs.anchorX = cs.cursorX
-			cs.anchorVirtY = sbLen - cs.scrollOffset + cs.cursorY
-		}
-	}
-	ms.markDirty()
-}
-
-func extractCopyTextLocked(ms *managedSession, cc *clientConn, area layout.Rect) string {
-	cs := cc.copyMode
-	w := ms.sess.ActiveWindow()
-	if cs == nil || w == nil {
-		return ""
-	}
-	p := w.Panes[cs.paneID]
-	if p == nil {
-		return ""
-	}
-	paneW := 80
-	for _, pr := range w.Tree.Rects(area) {
-		if pr.PaneID == cs.paneID {
-			paneW = pr.Rect.W
-			break
-		}
-	}
-
-	var out strings.Builder
-	p.VT().WithReadLock(func(view vt.ReadView) {
-		sbLen := view.ScrollbackLen()
-		curVirtY := sbLen - cs.scrollOffset + cs.cursorY
-		ax, ay := cs.anchorX, cs.anchorVirtY
-		bx, by := cs.cursorX, curVirtY
-		if !cs.hasSelection {
-			ax, bx = 0, paneW-1
-			ay, by = curVirtY, curVirtY
-		}
-		if ay > by || (ay == by && ax > bx) {
-			ax, bx = bx, ax
-			ay, by = by, ay
-		}
-
-		for vy := ay; vy <= by; vy++ {
-			startX := 0
-			endX := paneW - 1
-			if vy == ay {
-				startX = ax
-			}
-			if vy == by {
-				endX = bx
-			}
-			var line strings.Builder
-			for x := startX; x <= endX; x++ {
-				var c = view.ScrollbackCellAt(x, vy)
-				if vy >= sbLen {
-					c = view.CellAt(x, vy-sbLen)
-				}
-				if c == nil || c.Content == "" {
-					if c != nil && c.Width == 0 {
-						continue
-					}
-					line.WriteByte(' ')
-					continue
-				}
-				line.WriteString(c.Content)
-			}
-			out.WriteString(strings.TrimRight(line.String(), " "))
-			if vy < by {
-				out.WriteByte('\n')
-			}
-		}
-	})
-	return out.String()
 }
 
 func (s *Server) openPicker(curMS *managedSession, cc *clientConn, kind string) {
@@ -1856,10 +1870,11 @@ func (s *Server) createAndSwitchSession(oldMS *managedSession, cc *clientConn, r
 		env = os.Environ()
 	}
 
+	cfg := s.configSnapshot()
 	newMS := &managedSession{
 		name:      name,
 		createdAt: time.Now(),
-		cfg:       s.cfg,
+		cfg:       cfg,
 		env:       env,
 		clients:   make(map[*clientConn]struct{}),
 		effCols:   cols,
@@ -1873,11 +1888,11 @@ func (s *Server) createAndSwitchSession(oldMS *managedSession, cc *clientConn, r
 	if err != nil {
 		return nil, err
 	}
-	if s.cfg.DefaultShell != "" {
-		sess.SetDefaultShell(s.cfg.DefaultShell)
+	if cfg.DefaultShell != "" {
+		sess.SetDefaultShell(cfg.DefaultShell)
 	}
-	if s.cfg.HistoryLimit > 0 {
-		sess.SetHistoryLimit(s.cfg.HistoryLimit)
+	if cfg.HistoryLimit > 0 {
+		sess.SetHistoryLimit(cfg.HistoryLimit)
 	}
 	newMS.sess = sess
 
@@ -2087,7 +2102,7 @@ func (s *Server) handlePaneExit(ms *managedSession, paneID int) {
 		}
 		if c.copyMode != nil && c.copyMode.paneID == paneID {
 			c.copyMode = nil
-			if c.handler.Mode() == input.ModeCopy {
+			if m := c.handler.Mode(); m == input.ModeCopy || m == input.ModeCopySearch {
 				c.handler.Reset()
 			}
 		}

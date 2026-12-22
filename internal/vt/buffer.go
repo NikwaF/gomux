@@ -48,6 +48,17 @@ func (v ReadView) ScrollbackCellAt(x, y int) *uv.Cell {
 	return v.emu.ScrollbackCellAt(x, y)
 }
 
+// ScrollbackLine returns the direct uv.Line slice for scrollback row y (0 = oldest)
+// without cloning. Trailing blank cells are already trimmed by cvt.
+// The returned slice is only valid for the duration of WithReadLock.
+func (v ReadView) ScrollbackLine(y int) uv.Line {
+	sb := v.emu.Scrollback()
+	if sb == nil {
+		return nil
+	}
+	return sb.Line(y)
+}
+
 // LineCellAt returns the cell at column x for a virtual row where offset=0 is live screen.
 // rowIdx is measured from the top of the viewport with scrollback offset applied.
 func (v ReadView) LineCellAt(x, screenY, scrollOffset int) *uv.Cell {
@@ -195,6 +206,13 @@ func (b *Buffer) SetScrollbackSize(maxLines int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.emu.SetScrollbackSize(maxLines)
+}
+
+// ClearScrollback empties all stored scrollback history lines.
+func (b *Buffer) ClearScrollback() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.emu.ClearScrollback()
 }
 
 // SendKey forwards a key event encoded according to the child terminal's active modes.

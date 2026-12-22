@@ -16,6 +16,16 @@ import (
 	"github.com/NikwaF/gomux/internal/protocol"
 )
 
+func TestMain(m *testing.M) {
+	// Keep daemon tests hermetic regardless of the user's ~/.gomux.conf (e.g. base-index, prefix).
+	tmpDir, err := os.MkdirTemp("", "gomux-test-cfg-*")
+	if err == nil {
+		defer os.RemoveAll(tmpDir)
+		_ = os.Setenv("GOMUX_CONFIG", filepath.Join(tmpDir, "nonexistent.conf"))
+	}
+	os.Exit(m.Run())
+}
+
 func gridText(f protocol.Frame) string {
 	var sb strings.Builder
 	for _, row := range f.Rows {
@@ -398,6 +408,209 @@ func TestDaemonCopyModeMouseAndTmuxCLI(t *testing.T) {
 	clip, err := protocol.DecodeString(waitForMsg(t, c1, protocol.MsgClipboard, 2*time.Second))
 	if err != nil || !strings.Contains(clip, "COPY_TARGET") {
 		t.Fatalf("expected clipboard yank containing COPY_TARGET, got (%q, %v)", clip, err)
+	}
+}
+
+func TestDaemonVimCopyModeMotionsSearchAndLinewiseYank(t *testing.T) {
+	ep := filepath.Join(t.TempDir(), "gomux-vim.sock")
+	ln, err := ipc.Listen(ep)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	srv, done := ServeListener(ln, ep)
+	defer func() {
+		srv.Shutdown()
+		<-done
+	}()
+
+	c1, err := ipc.Dial(ep, time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c1.Close()
+
+	_ = protocol.WriteMessage(c1, protocol.MsgNewSession, protocol.EncodeNewSession(protocol.NewSessionReq{
+		Name: "vim", Cols: 80, Rows: 24, Dir: t.TempDir(), Env: os.Environ(),
+	}))
+	waitForMsg(t, c1, protocol.MsgAttached, 2*time.Second)
+
+	if err := SendKeys(ep, "vim", []string{"printf 'ALPHA_ONE beta.gamma\\nSECOND_LINE_NEEDLE tail\\n'", "Enter"}); err != nil {
+		t.Fatalf("SendKeys: %v", err)
+	}
+	waitForFrameText(t, c1, "SECOND_LINE_NEEDLE", 4*time.Second)
+
+	// Enter copy-mode and search backward for "second_line" (smart-case!).
+	sendKeys(t, c1,
+		protocol.KeyReq{Key: int32(tcell.KeyCtrlB)},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "["},
+	)
+	waitForFrameText(t, c1, "[COPY]", 2*time.Second)
+
+	sendKeys(t, c1,
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "?"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "s"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "e"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "c"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "o"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "n"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "d"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "_"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "l"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "i"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "n"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "e"},
+	)
+	waitForFrameText(t, c1, "?second_line", 2*time.Second)
+
+	// Commit search -> lands on SECOND_LINE_NEEDLE. Enter V-LINE visual mode.
+	sendKeys(t, c1,
+		protocol.KeyReq{Key: int32(tcell.KeyEnter)},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "V"},
+	)
+	waitForFrameText(t, c1, "[V-LINE]", 2*time.Second)
+
+	// Soft Esc clears V-LINE and returns to [COPY] without exiting copy-mode.
+	sendKeys(t, c1, protocol.KeyReq{Key: int32(tcell.KeyEscape)})
+	waitForFrameText(t, c1, "[COPY]", 2*time.Second)
+
+	// Select single word with v + e + y -> copies exact "SECOND_LINE_NEEDLE".
+	sendKeys(t, c1,
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "v"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "e"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "y"},
+	)
+	clip, err := protocol.DecodeString(waitForMsg(t, c1, protocol.MsgClipboard, 2*time.Second))
+	if err != nil || clip != "SECOND_LINE_NEEDLE" {
+		t.Fatalf("v+e+y clipboard = (%q, %v), want %q", clip, err, "SECOND_LINE_NEEDLE")
+	}
+
+	// Re-enter copy-mode, search ALPHA_ONE, move with w to beta, select BIGWORD with v + E + y.
+	sendKeys(t, c1,
+		protocol.KeyReq{Key: int32(tcell.KeyCtrlB)},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "["},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "?"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "A"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "L"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "P"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "H"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "A"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "_"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "O"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "N"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "E"},
+		protocol.KeyReq{Key: int32(tcell.KeyEnter)},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "w"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "v"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "E"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "y"},
+	)
+	clip2, err := protocol.DecodeString(waitForMsg(t, c1, protocol.MsgClipboard, 2*time.Second))
+	if err != nil || clip2 != "beta.gamma" {
+		t.Fatalf("w + v + E + y clipboard = (%q, %v), want %q", clip2, err, "beta.gamma")
+	}
+}
+
+func TestDaemonCommandPromptAndSourceFileHotReload(t *testing.T) {
+	ep := filepath.Join(t.TempDir(), "gomux-cmd.sock")
+	ln, err := ipc.Listen(ep)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	srv, done := ServeListener(ln, ep)
+	defer func() {
+		srv.Shutdown()
+		<-done
+	}()
+
+	c1, err := ipc.Dial(ep, time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c1.Close()
+
+	_ = protocol.WriteMessage(c1, protocol.MsgNewSession, protocol.EncodeNewSession(protocol.NewSessionReq{
+		Name: "base", Cols: 80, Rows: 24, Dir: t.TempDir(), Env: os.Environ(),
+	}))
+	waitForMsg(t, c1, protocol.MsgAttached, 2*time.Second)
+
+	// 1. Ctrl+B : -> `new -s work` creates & switches to session "work" without detaching.
+	sendKeys(t, c1,
+		protocol.KeyReq{Key: int32(tcell.KeyCtrlB)},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: ":"},
+	)
+	waitForFrameText(t, c1, ":", 2*time.Second)
+	sendTextKeys(t, c1, "new -s work")
+	sendKeys(t, c1, protocol.KeyReq{Key: int32(tcell.KeyEnter)})
+	if name, _ := protocol.DecodeString(waitForMsg(t, c1, protocol.MsgAttached, 2*time.Second)); name != "work" {
+		t.Fatalf(":new -s work switched to %q, want work", name)
+	}
+
+	// 2. Ctrl+B : -> Tab completion `ren` -> `rename-`, finish `session dev`, Enter.
+	sendKeys(t, c1,
+		protocol.KeyReq{Key: int32(tcell.KeyCtrlB)},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: ":"},
+	)
+	sendTextKeys(t, c1, "ren")
+	sendKeys(t, c1, protocol.KeyReq{Key: int32(tcell.KeyTab)})
+	waitForFrameText(t, c1, ":rename-", 2*time.Second)
+	sendTextKeys(t, c1, "session dev")
+	sendKeys(t, c1, protocol.KeyReq{Key: int32(tcell.KeyEnter)})
+	if name, _ := protocol.DecodeString(waitForMsg(t, c1, protocol.MsgAttached, 2*time.Second)); name != "dev" {
+		t.Fatalf(":rename-session dev switched to %q, want dev", name)
+	}
+
+	// 3. Ctrl+B : -> `:set -g base-index 1` updates live status bar immediately.
+	sendKeys(t, c1,
+		protocol.KeyReq{Key: int32(tcell.KeyCtrlB)},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: ":"},
+	)
+	sendTextKeys(t, c1, "set -g base-index 1")
+	sendKeys(t, c1, protocol.KeyReq{Key: int32(tcell.KeyEnter)})
+	waitForFrameText(t, c1, "set base-index 1", 2*time.Second)
+
+	// 4. Write a config file and hot-reload it via CLI RPC `SourceFile`:
+	// changes prefix -> C-a, mouse -> off (triggers MsgSetMouse), status-bg -> #112233, adds `bind r source-file`.
+	confPath := filepath.Join(t.TempDir(), "live.conf")
+	confBody := "set -g prefix C-a\nset -g mouse off\nset -g status-bg \"#112233\"\nbind r source-file " + confPath + "\n"
+	if err := os.WriteFile(confPath, []byte(confBody), 0o600); err != nil {
+		t.Fatalf("write conf: %v", err)
+	}
+	if err := SourceFile(ep, confPath); err != nil {
+		t.Fatalf("SourceFile RPC: %v", err)
+	}
+
+	// Client must receive live MsgSetMouse = 0.
+	mousePayload := waitForMsg(t, c1, protocol.MsgSetMouse, 2*time.Second)
+	if len(mousePayload) != 1 || mousePayload[0] != 0 {
+		t.Fatalf("MsgSetMouse payload = %v, want [0]", mousePayload)
+	}
+
+	// Verify new prefix C-a works immediately + custom `bind r source-file` triggers notice!
+	sendKeys(t, c1,
+		protocol.KeyReq{Key: int32(tcell.KeyCtrlA)},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "r"},
+	)
+	waitForFrameText(t, c1, "sourced ", 2*time.Second)
+
+	// 5. `:kill-session -t base` kills the other session while keeping "dev" alive.
+	sendKeys(t, c1,
+		protocol.KeyReq{Key: int32(tcell.KeyCtrlA)},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: ":"},
+	)
+	sendTextKeys(t, c1, "kill-session -t base")
+	sendKeys(t, c1, protocol.KeyReq{Key: int32(tcell.KeyEnter)})
+	waitForFrameText(t, c1, "killed session: base", 2*time.Second)
+
+	list, err := ListSessions(ep)
+	if err != nil || len(list) != 1 || list[0].Name != "dev" {
+		t.Fatalf("ListSessions after :kill-session = (%+v, %v), want only [dev]", list, err)
+	}
+
+	// Verify new status-bg color #112233 is actually active on the server config snapshot.
+	cfg := srv.configSnapshot()
+	wantBg := protocol.CellColor{Kind: protocol.ColorRGB, R: 0x11, G: 0x22, B: 0x33}
+	if cfg.StatusBg != wantBg || cfg.PrefixRune != 'a' || cfg.Mouse {
+		t.Fatalf("reloaded server cfg = %+v", cfg)
 	}
 }
 
