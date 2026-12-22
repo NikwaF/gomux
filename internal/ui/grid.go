@@ -107,6 +107,7 @@ type PickerOverlay struct {
 	Selected    int
 	SearchMode  bool
 	SearchQuery string
+	Hint        string
 }
 
 // CopyOverlay describes a per-client vim-style scrollback/copy-mode view over one pane.
@@ -300,8 +301,13 @@ func applyPickerOverlay(g *Grid, p *PickerOverlay) {
 		return
 	}
 
+	hint := p.Hint
+	if hint == "" {
+		hint = "↑↓/jk /:search 0-9 Esc/q"
+	}
+
 	// Determine box width from content, clamped cleanly inside viewport.
-	maxContentW := max(len([]rune(p.Title))+4, len([]rune("↑↓/jk /:search 0-9 Esc/q"))+2)
+	maxContentW := max(len([]rune(p.Title))+4, len([]rune(hint))+2)
 	if p.SearchMode || p.SearchQuery != "" {
 		if qw := len([]rune(p.SearchQuery)) + 6; qw > maxContentW {
 			maxContentW = qw
@@ -473,7 +479,7 @@ func applyPickerOverlay(g *Grid, p *PickerOverlay) {
 		prompt := "/ " + p.SearchQuery + "█"
 		putText(startX+2, hintY, innerW-2, prompt, borderFg, boxBg, CellAttrBold)
 	} else {
-		putText(startX+2, hintY, innerW-2, "↑↓/jk /:search 0-9 Esc/q", metaFg, boxBg, 0)
+		putText(startX+2, hintY, innerW-2, hint, metaFg, boxBg, 0)
 	}
 
 	// Bottom border.

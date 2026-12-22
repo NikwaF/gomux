@@ -194,3 +194,42 @@ func TestHandlerPickerSearchMode(t *testing.T) {
 		t.Fatalf("Esc in search mode got %+v", act)
 	}
 }
+
+func TestHandlerNewSessionShortcutsAndBinding(t *testing.T) {
+	h := NewHandler()
+	h.SetBindings(map[string]string{"S": "new-session"})
+
+	// Built-in Ctrl+B C (Shift+C).
+	h.HandleKey(tcell.NewEventKey(tcell.KeyCtrlB, "", tcell.ModNone))
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "C", tcell.ModNone)); act.Type != ActionNewSessionStart {
+		t.Fatalf("Ctrl+B C got %v, want ActionNewSessionStart", act.Type)
+	}
+
+	// Custom bind S new-session.
+	h.HandleKey(tcell.NewEventKey(tcell.KeyCtrlB, "", tcell.ModNone))
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "S", tcell.ModNone)); act.Type != ActionNewSessionStart {
+		t.Fatalf("bind S new-session got %v, want ActionNewSessionStart", act.Type)
+	}
+
+	// ModeNewSession prompt accepts text, backspace, Ctrl+U, commit, and cancel.
+	h.EnterNewSession()
+	if h.Mode() != ModeNewSession {
+		t.Fatalf("expected ModeNewSession, got %v", h.Mode())
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "w", tcell.ModNone)); act.Type != ActionPromptRune || act.Text != "w" {
+		t.Fatalf("new-session rune got %+v", act)
+	}
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyEnter, "", tcell.ModNone)); act.Type != ActionPromptCommit || h.Mode() != ModeNormal {
+		t.Fatalf("new-session enter got (%+v, %v)", act, h.Mode())
+	}
+	h.EnterNewSession()
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyEscape, "", tcell.ModNone)); act.Type != ActionPromptCancel || h.Mode() != ModeNormal {
+		t.Fatalf("new-session esc got (%+v, %v)", act, h.Mode())
+	}
+
+	// Pressing 'c' inside ModePicker emits ActionPickerNewSession without clearing mode.
+	h.EnterPicker()
+	if act := h.HandleKey(tcell.NewEventKey(tcell.KeyRune, "c", tcell.ModNone)); act.Type != ActionPickerNewSession || h.Mode() != ModePicker {
+		t.Fatalf("picker c got (%+v, %v), want (ActionPickerNewSession, ModePicker)", act, h.Mode())
+	}
+}

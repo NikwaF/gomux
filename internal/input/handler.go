@@ -11,6 +11,7 @@ const (
 	ModeConfirmKill
 	ModeRenameSession
 	ModeRenameWindow
+	ModeNewSession
 	ModePicker
 	ModePickerSearch
 	ModeCopy
@@ -47,6 +48,7 @@ const (
 	ActionDetach
 	ActionRenameSessionStart
 	ActionRenameWindowStart
+	ActionNewSessionStart
 	ActionOpenSessionPicker
 	ActionOpenWindowPicker
 	ActionPromptRune
@@ -58,6 +60,7 @@ const (
 	ActionPickerSelect
 	ActionPickerJump
 	ActionPickerCancel
+	ActionPickerNewSession
 	ActionPickerSearchStart
 	ActionPickerSearchEscape
 	ActionEnterCopyMode
@@ -135,6 +138,8 @@ func parseBindCommand(cmd string) (ActionType, bool) {
 		return ActionSplitHorizontal, true
 	case "new-window":
 		return ActionNewWindow, true
+	case "new-session":
+		return ActionNewSessionStart, true
 	case "kill-pane":
 		return ActionKillPaneRequest, true
 	case "detach", "detach-client":
@@ -174,6 +179,11 @@ func (h *Handler) EnterRenameSession() {
 // EnterRenameWindow transitions into inline window rename mode.
 func (h *Handler) EnterRenameWindow() {
 	h.mode = ModeRenameWindow
+}
+
+// EnterNewSession transitions into inline new-session name prompt mode.
+func (h *Handler) EnterNewSession() {
+	h.mode = ModeNewSession
 }
 
 // EnterPicker transitions into floating picker navigation mode.
@@ -220,7 +230,7 @@ func (h *Handler) HandleKey(ev *tcell.EventKey) Action {
 		}
 		return Action{Type: ActionKillPaneCancel}
 
-	case ModeRenameSession, ModeRenameWindow:
+	case ModeRenameSession, ModeRenameWindow, ModeNewSession:
 		return h.handlePromptKey(ev)
 
 	case ModePicker:
@@ -297,6 +307,8 @@ func (h *Handler) handlePickerKey(ev *tcell.EventKey) Action {
 		case '/':
 			h.mode = ModePickerSearch
 			return Action{Type: ActionPickerSearchStart}
+		case 'c':
+			return Action{Type: ActionPickerNewSession}
 		case 'q', 'Q':
 			h.mode = ModeNormal
 			return Action{Type: ActionPickerCancel}
@@ -471,6 +483,8 @@ func (h *Handler) handlePrefixCommand(ev *tcell.EventKey) Action {
 			return Action{Type: ActionToggleZoom}
 		case 'c':
 			return Action{Type: ActionNewWindow}
+		case 'C':
+			return Action{Type: ActionNewSessionStart}
 		case 'n':
 			return Action{Type: ActionNextWindow}
 		case 'p':

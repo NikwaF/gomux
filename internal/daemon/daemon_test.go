@@ -456,3 +456,103 @@ func TestDaemonFloatingPickerFuzzySearch(t *testing.T) {
 		t.Fatalf("fuzzy jump = %q, want backend-api", name)
 	}
 }
+
+func TestDaemonNewSessionWithoutDetach(t *testing.T) {
+	ep := filepath.Join(t.TempDir(), "gomux-newsess.sock")
+	ln, err := ipc.Listen(ep)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	srv, done := ServeListener(ln, ep)
+	defer func() {
+		srv.Shutdown()
+		<-done
+	}()
+
+	c, err := ipc.Dial(ep, time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.Close()
+
+	_ = protocol.WriteMessage(c, protocol.MsgNewSession, protocol.EncodeNewSession(protocol.NewSessionReq{
+		Name: "alpha", Cols: 80, Rows: 24, Dir: t.TempDir(), Env: os.Environ(),
+	}))
+	if name, _ := protocol.DecodeString(waitForMsg(t, c, protocol.MsgAttached, 2*time.Second)); name != "alpha" {
+		t.Fatalf("initial session = %q, want alpha", name)
+	}
+
+	// 1. Ctrl+B C -> create "beta" and switch directly without detaching.
+	sendKeys(t, c,
+		protocol.KeyReq{Key: int32(tcell.KeyCtrlB)},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "C"},
+	)
+	waitForFrameText(t, c, "new-session:", 2*time.Second)
+	sendTextKeys(t, c, "beta")
+	sendKeys(t, c, protocol.KeyReq{Key: int32(tcell.KeyEnter)})
+	if name, _ := protocol.DecodeString(waitForMsg(t, c, protocol.MsgAttached, 3*time.Second)); name != "beta" {
+		t.Fatalf("Ctrl+B C switched to %q, want beta", name)
+	}
+
+	// Duplicate session name rejected without spawning or detaching.
+	sendKeys(t, c,
+		protocol.KeyReq{Key: int32(tcell.KeyCtrlB)},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "C"},
+	)
+	waitForFrameText(t, c, "new-session:", 2*time.Second)
+	sendTextKeys(t, c, "alpha")
+	sendKeys(t, c, protocol.KeyReq{Key: int32(tcell.KeyEnter)})
+	waitForFrameText(t, c, "duplicate session: alpha", 2*time.Second)
+
+	// 2. Empty name + Enter auto-generates sequential session "0".
+	sendKeys(t, c,
+		protocol.KeyReq{Key: int32(tcell.KeyCtrlB)},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "C"},
+		protocol.KeyReq{Key: int32(tcell.KeyEnter)},
+	)
+	if name, _ := protocol.DecodeString(waitForMsg(t, c, protocol.MsgAttached, 3*time.Second)); name != "0" {
+		t.Fatalf("empty new-session name = %q, want 0", name)
+	}
+
+	// 3. Pressing 'c' inside window tree popup (Ctrl+B w) must NOT open new-session prompt.
+	sendKeys(t, c,
+		protocol.KeyReq{Key: int32(tcell.KeyCtrlB)},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "w"},
+	)
+	waitForFrameText(t, c, "Windows", 2*time.Second)
+	sendKeys(t, c,
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "c"},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "q"},
+	)
+
+	// 4. Session switcher (Ctrl+B s) shows c:new hint and pressing 'c' creates "gamma".
+	sendKeys(t, c,
+		protocol.KeyReq{Key: int32(tcell.KeyCtrlB)},
+		protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "s"},
+	)
+	waitForFrameText(t, c, "c:new", 2*time.Second)
+	sendKeys(t, c, protocol.KeyReq{Key: int32(tcell.KeyRune), Str: "c"})
+	waitForFrameText(t, c, "new-session:", 2*time.Second)
+	sendTextKeys(t, c, "gamma")
+	sendKeys(t, c, protocol.KeyReq{Key: int32(tcell.KeyEnter)})
+	if name, _ := protocol.DecodeString(waitForMsg(t, c, protocol.MsgAttached, 3*time.Second)); name != "gamma" {
+		t.Fatalf("picker c switched to %q, want gamma", name)
+	}
+
+	list, err := ListSessions(ep)
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	if len(list) != 4 {
+		t.Fatalf("expected 4 live sessions, got %+v", list)
+	}
+	for _, info := range list {
+		wantClients := uint16(0)
+		if info.Name == "gamma" {
+			wantClients = 1
+		}
+		if info.Clients != wantClients {
+			t.Fatalf("session %s clients = %d, want %d", info.Name, info.Clients, wantClients)
+		}
+	}
+}

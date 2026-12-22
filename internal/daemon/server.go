@@ -50,23 +50,25 @@ type filteredPickerEntry struct {
 }
 
 type pickerState struct {
-	title      string
-	all        []pickerEntry
-	filtered   []filteredPickerEntry
-	query      string
-	searchMode bool
-	selected   int
+	title           string
+	isSessionPicker bool
+	all             []pickerEntry
+	filtered        []filteredPickerEntry
+	query           string
+	searchMode      bool
+	selected        int
 }
 
-func newPickerState(title string, entries []pickerEntry, selected int) *pickerState {
+func newPickerState(title string, isSessionPicker bool, entries []pickerEntry, selected int) *pickerState {
 	for i := range entries {
 		entries[i].origRunes, entries[i].lowerRunes = ui.LowerRunes(entries[i].label)
 	}
 	ps := &pickerState{
-		title:    title,
-		all:      entries,
-		filtered: make([]filteredPickerEntry, 0, len(entries)),
-		selected: selected,
+		title:           title,
+		isSessionPicker: isSessionPicker,
+		all:             entries,
+		filtered:        make([]filteredPickerEntry, 0, len(entries)),
+		selected:        selected,
 	}
 	ps.refilter(false)
 	return ps
@@ -111,12 +113,17 @@ func (p *pickerState) toOverlay() *ui.PickerOverlay {
 			MatchPos: fe.matchPos,
 		}
 	}
+	hint := ""
+	if p.isSessionPicker {
+		hint = "↑↓/jk /:search c:new 0-9 Esc/q"
+	}
 	return &ui.PickerOverlay{
 		Title:       p.title,
 		Items:       items,
 		Selected:    p.selected,
 		SearchMode:  p.searchMode,
 		SearchQuery: p.query,
+		Hint:        hint,
 	}
 }
 
@@ -250,6 +257,8 @@ func (c *clientConn) composeClientGridLocked(ms *managedSession, base *ui.Grid, 
 		statusRow = ui.RenderPromptRow(base.Width, fmt.Sprintf(" rename-session: %s█", c.renameBuf), false)
 	case input.ModeRenameWindow:
 		statusRow = ui.RenderPromptRow(base.Width, fmt.Sprintf(" rename-window: %s█", c.renameBuf), false)
+	case input.ModeNewSession:
+		statusRow = ui.RenderPromptRow(base.Width, fmt.Sprintf(" new-session: %s█", c.renameBuf), false)
 	case input.ModeCopy:
 		if base.Height > 0 {
 			hint := " [COPY] hjkl/arrows g/G Ctrl+U/D Space/v:sel y/Enter:copy q/Esc:quit"
@@ -301,6 +310,7 @@ type managedSession struct {
 	name      string
 	createdAt time.Time
 	cfg       config.Config
+	env       []string
 
 	mu            sync.Mutex
 	sess          *session.Session
@@ -947,19 +957,20 @@ func (s *Server) createSession(req protocol.NewSessionReq, cc *clientConn) (*man
 		return nil, fmt.Errorf("duplicate session: %s", name)
 	}
 
+	env := req.Env
+	if len(env) == 0 {
+		env = os.Environ()
+	}
+
 	ms := &managedSession{
 		name:      name,
 		createdAt: time.Now(),
 		cfg:       s.cfg,
+		env:       env,
 		clients:   make(map[*clientConn]struct{}),
 		effCols:   cols,
 		effRows:   rows,
 		onWake:    s.wake,
-	}
-
-	env := req.Env
-	if len(env) == 0 {
-		env = os.Environ()
 	}
 
 	sess, err := session.NewWithDir(name, ms.paneAreaLocked(), req.Dir, env, ms.markDirty, func(paneID int) {
@@ -1137,6 +1148,18 @@ func (s *Server) serveAttachedClient(initialMS *managedSession, cc *clientConn) 
 				s.flushSession(curMS, time.Now())
 				continue
 			}
+			if res.newSession != nil {
+				nextMS, err := s.createAndSwitchSession(curMS, cc, *res.newSession)
+				if err != nil {
+					curMS.mu.Lock()
+					cc.setNoticeLocked(err.Error(), curMS)
+					curMS.mu.Unlock()
+				} else if nextMS != nil {
+					curMS = nextMS
+				}
+				s.flushSession(curMS, time.Now())
+				continue
+			}
 			if res.switchTo != nil {
 				if nextMS := s.switchClientSession(curMS, cc, *res.switchTo); nextMS != nil {
 					curMS = nextMS
@@ -1249,6 +1272,7 @@ type keyResult struct {
 	forwarded     bool
 	openPicker    string // "session" or "window"
 	renameSession *string
+	newSession    *string
 	switchTo      *switchTarget
 	clipboard     string
 }
@@ -1433,6 +1457,12 @@ func (s *Server) handleClientKey(ms *managedSession, cc *clientConn, ev *tcell.E
 			ms.markDirty()
 		}
 
+	case input.ActionNewSessionStart:
+		cc.renameBuf = ""
+		cc.notice = ""
+		cc.handler.EnterNewSession()
+		ms.markDirty()
+
 	case input.ActionPromptRune:
 		if prevMode == input.ModePickerSearch {
 			if cc.picker != nil && utf8.RuneCountInString(cc.picker.query) < 64 {
@@ -1443,7 +1473,7 @@ func (s *Server) handleClientKey(ms *managedSession, cc *clientConn, ev *tcell.E
 			return keyResult{}
 		}
 		limit := maxWindowNameRunes
-		if prevMode == input.ModeRenameSession {
+		if prevMode == input.ModeRenameSession || prevMode == input.ModeNewSession {
 			limit = maxSessionNameRunes
 		}
 		if utf8.RuneCountInString(cc.renameBuf)+utf8.RuneCountInString(action.Text) <= limit {
@@ -1488,6 +1518,9 @@ func (s *Server) handleClientKey(ms *managedSession, cc *clientConn, ev *tcell.E
 		cc.renameBuf = ""
 		if prevMode == input.ModeRenameSession {
 			return keyResult{renameSession: &val}
+		}
+		if prevMode == input.ModeNewSession {
+			return keyResult{newSession: &val}
 		}
 		if prevMode == input.ModeRenameWindow {
 			if val != "" {
@@ -1540,6 +1573,15 @@ func (s *Server) handleClientKey(ms *managedSession, cc *clientConn, ev *tcell.E
 	case input.ActionPickerCancel:
 		cc.picker = nil
 		ms.markDirty()
+
+	case input.ActionPickerNewSession:
+		if cc.picker != nil && cc.picker.isSessionPicker {
+			cc.picker = nil
+			cc.renameBuf = ""
+			cc.notice = ""
+			cc.handler.EnterNewSession()
+			ms.markDirty()
+		}
 
 	case input.ActionPickerSelect:
 		if cc.picker == nil || len(cc.picker.filtered) == 0 {
@@ -1763,11 +1805,134 @@ func (s *Server) openPicker(curMS *managedSession, cc *clientConn, kind string) 
 	}
 	curMS.mu.Lock()
 	if !curMS.closed {
-		cc.picker = newPickerState(title, items, selected)
+		cc.picker = newPickerState(title, kind == "session", items, selected)
 		cc.handler.EnterPicker()
 		curMS.markDirty()
 	}
 	curMS.mu.Unlock()
+}
+
+func (s *Server) createAndSwitchSession(oldMS *managedSession, cc *clientConn, rawName string) (*managedSession, error) {
+	name := strings.TrimSpace(rawName)
+	if utf8.RuneCountInString(name) > maxSessionNameRunes {
+		return nil, fmt.Errorf("session name too long (max %d)", maxSessionNameRunes)
+	}
+
+	// Fast upfront check avoids spawning a PTY/shell when name is already taken.
+	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		return nil, errors.New("server is shutting down")
+	}
+	if name != "" {
+		if _, exists := s.sessions[name]; exists {
+			s.mu.Unlock()
+			return nil, fmt.Errorf("duplicate session: %s", name)
+		}
+	}
+	s.mu.Unlock()
+
+	// Snapshot active pane CWD, client dimensions, and env without holding s.mu during process spawn.
+	oldMS.mu.Lock()
+	if oldMS.closed {
+		oldMS.mu.Unlock()
+		return nil, errors.New("current session closed")
+	}
+	dir := ""
+	if ap := oldMS.sess.ActivePane(); ap != nil {
+		dir = ap.CWD()
+	}
+	cols, rows := cc.cols, cc.rows
+	env := oldMS.env
+	oldMS.mu.Unlock()
+
+	if cols < 1 {
+		cols = 80
+	}
+	if rows < 2 {
+		rows = 24
+	}
+	if len(env) == 0 {
+		env = os.Environ()
+	}
+
+	newMS := &managedSession{
+		name:      name,
+		createdAt: time.Now(),
+		cfg:       s.cfg,
+		env:       env,
+		clients:   make(map[*clientConn]struct{}),
+		effCols:   cols,
+		effRows:   rows,
+		onWake:    s.wake,
+	}
+
+	sess, err := session.NewWithDir(name, newMS.paneAreaLocked(), dir, env, newMS.markDirty, func(paneID int) {
+		s.handlePaneExit(newMS, paneID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if s.cfg.DefaultShell != "" {
+		sess.SetDefaultShell(s.cfg.DefaultShell)
+	}
+	if s.cfg.HistoryLimit > 0 {
+		sess.SetHistoryLimit(s.cfg.HistoryLimit)
+	}
+	newMS.sess = sess
+
+	abortNew := func(err error) (*managedSession, error) {
+		newMS.mu.Lock()
+		newMS.closed = true
+		newMS.mu.Unlock()
+		sess.Close()
+		return nil, err
+	}
+
+	// Atomically register newMS and move cc from oldMS -> newMS under s.mu -> ms.mu order.
+	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		return abortNew(errors.New("server is shutting down"))
+	}
+	finalName := name
+	if finalName == "" {
+		finalName = s.nextSessionNameLocked()
+	} else if _, exists := s.sessions[finalName]; exists {
+		s.mu.Unlock()
+		return abortNew(fmt.Errorf("duplicate session: %s", finalName))
+	}
+
+	oldMS.mu.Lock()
+	if _, attached := oldMS.clients[cc]; !attached {
+		oldMS.mu.Unlock()
+		s.mu.Unlock()
+		return abortNew(errors.New("client detached"))
+	}
+	delete(oldMS.clients, cc)
+	if !oldMS.closed {
+		oldMS.recomputeSizeLocked()
+		oldMS.markDirty()
+	}
+	oldMS.mu.Unlock()
+
+	newMS.mu.Lock()
+	newMS.name = finalName
+	newMS.sess.Name = finalName
+	cc.lastGrid = nil
+	cc.copyMode = nil
+	cc.dragNode = nil
+	cc.picker = nil
+	newMS.clients[cc] = struct{}{}
+	newMS.markDirty()
+	newMS.mu.Unlock()
+
+	s.sessions[finalName] = newMS
+	s.mu.Unlock()
+
+	_ = cc.send(protocol.MsgAttached, protocol.EncodeString(finalName))
+	s.flushSession(oldMS, time.Now())
+	return newMS, nil
 }
 
 func (s *Server) renameSession(ms *managedSession, rawName string) error {

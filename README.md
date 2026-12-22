@@ -83,6 +83,7 @@ gomux show-options                    # Print active ~/.gomux.conf options
 | `Ctrl+B` `z` | Toggle zoom on active pane (`*Z` in status bar) |
 | `Ctrl+B` `[` | Enter vim-style scrollback / copy-mode |
 | `Ctrl+B` `c` | Create a new window (inherits active pane CWD on Linux) |
+| `Ctrl+B` `C` | Create a new session and switch immediately without detaching |
 | `Ctrl+B` `n` / `p` | Next / previous window (smart-cycles across sessions at edges) |
 | `Ctrl+B` `0`–`9` | Select window by index (respects `base-index`) |
 | `Ctrl+B` `(` / `)` | Previous / next session |
@@ -94,7 +95,7 @@ gomux show-options                    # Print active ~/.gomux.conf options
 
 **Copy-mode (`Ctrl+B [`):** `h`/`j`/`k`/`l` or arrows, `Ctrl+U`/`Ctrl+D` or `PgUp`/`PgDn`, `g`/`G` top/bottom, `Space`/`v` toggle selection, `y`/`Enter` copy via OSC 52 clipboard, `q`/`Esc` exit.
 
-**Floating switchers (`s` / `w`):** `↑`/`↓` or `j`/`k`, `/` for live fuzzy search (`Ctrl+N`/`Ctrl+P` to move, two-step `Esc` clears query then closes), `0`–`9` jump, `Enter` select, `Esc`/`q` cancel.
+**Floating switchers (`s` / `w`):** `↑`/`↓` or `j`/`k`, `/` for live fuzzy search (`Ctrl+N`/`Ctrl+P` to move, two-step `Esc` clears query then closes), `c` to create a new session (in `Ctrl+B s`), `0`–`9` jump, `Enter` select, `Esc`/`q` cancel.
 
 **Mouse (`mouse on` by default):** click inside a pane to focus, drag any border divider to resize, wheel up/down to scroll history.
 
